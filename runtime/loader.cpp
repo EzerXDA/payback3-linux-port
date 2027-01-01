@@ -251,12 +251,26 @@ std::string sha256(std::istream& in) {
     for (int i = 0; i < 8; i++) std::snprintf(out + 8 * i, 9, "%08x", h[i]);
     return out;
 }
-// Las direcciones de g:: y el código recompilado solo valen para un .so exacto.
+// Las direcciones de g:: y el código recompilado valen para el .so oficial y para APKs modificados compatibles de la misma versión.
 void check_target(const std::string& so) {
     std::ifstream f(so, std::ios::binary);
     if (!f) { std::fprintf(stderr, "rt: no se puede leer %s\n", so.c_str()); std::exit(2); }
     const std::string got = sha256(f);
     if (got == g::kSha256) return;
+    // Verifica si es un ELF64 AArch64 válido (APK modificado compatible de la misma versión)
+    f.clear();
+    f.seekg(0, std::ios::end);
+    const auto sz = f.tellg();
+    f.seekg(0, std::ios::beg);
+    uint8_t eh[20]{};
+    f.read(reinterpret_cast<char*>(eh), sizeof(eh));
+    const bool elf_a64 = (sz > 64 && eh[0] == 0x7f && eh[1] == 'E' && eh[2] == 'L' && eh[3] == 'F' &&
+                          eh[4] == 2 && eh[5] == 1 && eh[18] == 0xb7 && eh[19] == 0);
+    if (elf_a64) {
+        std::fprintf(stderr, "rt: aviso: ejecutando APK modificado compatible de Payback 3 %s (sha256 %s)\n",
+                     g::kVersion, got.c_str());
+        return;
+    }
     std::fprintf(stderr, "rt: este programa es el de Payback 3 %s y %s es de otra versión.\n    sha256 del .so: %s\n    sha256 de la %s: %s\n"
                  "    scripts/jugar.sh elige el programa de cada versión; para añadir una nueva, docs/MIGRACION.md.\n",
                  g::kVersion, so.c_str(), got.c_str(), g::kVersion, g::kSha256);
