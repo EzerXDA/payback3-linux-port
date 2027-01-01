@@ -8,8 +8,8 @@
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
-    app.setApplicationName("Payback 3 UP");
-    app.setDesktopFileName("payback3-up");
+    app.setApplicationName("Reckoning Launcher");
+    app.setDesktopFileName("reckoning-launcher");
     app.setStyle("Fusion");
     app.setQuitOnLastWindowClosed(false);
 

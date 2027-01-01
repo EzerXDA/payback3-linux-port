@@ -1,6 +1,6 @@
-# Payback 3 UP — Legacy CPU & Mod Launcher Edition
+# Reckoning Launcher (Payback 3 PC — Legacy CPU & Mod Edition)
 
-> Fork / edition based on **[Ricky182771/payback3-up](https://github.com/Ricky182771/payback3-up)** with:
+> Static ahead-of-time PC launcher & port for **Payback 3**, based on **[Ricky182771/payback3-up](https://github.com/Ricky182771/payback3-up)** with:
 > - **Legacy x86-64 CPU support (SSE4.1 / SSE4.2 / POPCNT — `x86-64-v2`, no AVX2 or FMA required!)**: runs smoothly on older Intel Core (1st–3rd gen like i5-3330 Ivy Bridge) and AMD CPUs.
 > - **Official & Modded 3.0.6 APK support**: choose either the official Play Store APK/XAPK **or** compatible modded 3.0.6 APKs directly in the launcher (each APK keeps its own separated compilation & BC7 texture cache by SHA-256).
 > - **Graphics & Performance Presets in the Qt6 Launcher**: pick `Ultra Performance / Legacy GPU (540p)`, `Balanced (720p · 60 FPS)`, `HD (900p)`, `Full HD (1080p)`, or `Automatic` right from the main launcher window.
@@ -13,7 +13,7 @@ scripts/terceros.sh
 scripts/build.sh
 cmake -S tools/lanzador/qt -B build-lanzador -G Ninja -DBUILD_TESTING=OFF
 cmake --build build-lanzador --parallel 4
-./abrir-launcher.sh
+./reckoning-launcher.sh
 ```
 
 ---

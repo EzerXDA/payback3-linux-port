@@ -145,7 +145,7 @@ Ventana::Ventana(ComandoMotor comando, const QString &ruta, bool espanolSistema)
     : comando(std::move(comando)), motor(this->comando), espanolSistema(espanolSistema), espanol(espanolSistema),
       paletaSistema(QApplication::palette())
 {
-    setWindowTitle("Payback 3 UP — Legacy CPU Edition");
+    setWindowTitle("Reckoning Launcher");
     resize(680, 600);
     setMinimumSize(420, 390);
     const auto documentos = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
@@ -465,8 +465,8 @@ void Ventana::cambiarIdioma(int opcion)
 
 void Ventana::retraducir()
 {
-    afiliacion->setText(texto("Port no oficial. No está afiliado a Apex Designs.",
-                             "Unofficial port. Not affiliated with Apex Designs."));
+    afiliacion->setText(texto("Payback 3 PC · Legacy CPU & Mod Edition (basado en Payback 3 UP · no afiliado a Apex Designs).",
+                             "Payback 3 PC · Legacy CPU & Mod Edition (based on Payback 3 UP · not affiliated with Apex Designs)."));
     etiquetaTema->setText(texto("&Tema", "&Theme"));
     etiquetaIdioma->setText(texto("&Idioma", "&Language"));
     idioma->setItemText(0, texto("Sistema", "System"));
