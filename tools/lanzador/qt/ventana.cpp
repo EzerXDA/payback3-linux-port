@@ -343,12 +343,15 @@ QLabel#versionCard {
     font-size: 11px;
     font-weight: 600;
 }
+QToolButton#cambiarApk::menu-indicator {
+    image: none;
+    width: 0px;
+}
 QLabel#sysBadge {
     background-color: #ff6b1a;
     color: #0b0b0e;
-    border-radius: 9px;
-    padding: 1px 6px;
-    font-size: 10px;
+    border-radius: 11px;
+    font-size: 11px;
     font-weight: 800;
 }
 QLabel#sysBadge[ok="true"] {
@@ -422,7 +425,8 @@ QProgressBar#avance { background-color: #e2e5ee; border: none; border-radius: 4p
 QProgressBar#avance::chunk { background-color: #ff6b1a; border-radius: 4px; }
 QScrollArea { background: transparent; border: none; }
 QLabel#versionCard { background-color: #ffffff; border: 1px solid #d7dbe4; border-radius: 8px; padding: 7px 10px; color: #5b6170; font-size: 11px; }
-QLabel#sysBadge { background-color: #ff6b1a; color: #ffffff; border-radius: 9px; padding: 1px 6px; font-size: 10px; font-weight: 800; }
+QToolButton#cambiarApk::menu-indicator { image: none; width: 0px; }
+QLabel#sysBadge { background-color: #ff6b1a; color: #ffffff; border-radius: 11px; font-size: 11px; font-weight: 800; }
 QLabel#sysBadge[ok="true"] { background-color: #dcfce7; color: #15803d; }
 QLabel#error { color: #c81e2f; font-weight: 700; }
 QLabel#aviso { color: #b45309; font-weight: 600; }
@@ -521,9 +525,10 @@ Ventana::Ventana(ComandoMotor comando, const QString &ruta, bool espanolSistema)
     connect(navSistema, &QPushButton::clicked, this, [this] { cambiarPagina(1); });
     badgeSistema = new QLabel("…");
     badgeSistema->setObjectName("sysBadge");
+    badgeSistema->setFixedSize(22, 22);
     badgeSistema->setAlignment(Qt::AlignCenter);
     sysNavRow->addWidget(navSistema, 1);
-    sysNavRow->addWidget(badgeSistema);
+    sysNavRow->addWidget(badgeSistema, 0, Qt::AlignVCenter);
 
     verRegistro = new QPushButton;
     verRegistro->setObjectName("navBtn");
@@ -1002,7 +1007,7 @@ void Ventana::retraducir()
 {
     navJogar->setText(texto("▶   Jogar", "▶   Jugar", "▶   Play"));
     configuracion->setText(texto("⚙   Configurações", "⚙   Configuración", "⚙   Settings"));
-    mantenimiento->setText(texto("💾  Saves & Cache", "💾  Partidas y Caché", "💾  Saves & Cache"));
+    mantenimiento->setText(texto("💾  Saves && Cache", "💾  Partidas y Caché", "💾  Saves && Cache"));
     navSistema->setText(texto("🛡  Sistema", "🛡  Sistema", "🛡  System"));
     verRegistro->setText(texto("📄  Logs", "📄  Registros", "📄  Logs"));
 
