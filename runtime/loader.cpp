@@ -252,6 +252,15 @@ std::string sha256(std::istream& in) {
     return out;
 }
 // Las direcciones de g:: y el código recompilado valen para el .so oficial y para APKs modificados compatibles de la misma versión.
+void svc(Ctx* c) {
+    if (c->x[8] == 226 /* __NR_mprotect */) {
+        int r = ::mprotect(reinterpret_cast<void*>(c->x[0]), static_cast<size_t>(c->x[1]), static_cast<int>(c->x[2]));
+        c->x[0] = (r == 0) ? 0ull : static_cast<uint64_t>(-1);
+        return;
+    }
+    trap(c, c->pc, "svc no soportado");
+}
+
 void check_target(const std::string& so) {
     std::ifstream f(so, std::ios::binary);
     if (!f) { std::fprintf(stderr, "rt: no se puede leer %s\n", so.c_str()); std::exit(2); }

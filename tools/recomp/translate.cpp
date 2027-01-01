@@ -652,6 +652,11 @@ bool do_system(Ctx_& x) {
                                           "prfm", "prfum", "isb", "csdb", "sevl", "wfe", "wfi", "sev", "esb", "psb"};
     if (nops.count(m)) { x.res.system = true; x.res.code = "/* nop */"; return true; }
     if (m == "dmb" || m == "dsb") { x.res.system = true; x.res.code = "__atomic_thread_fence(__ATOMIC_SEQ_CST);"; return true; }
+    if (m == "svc") {
+        x.res.system = true;
+        x.res.code = "rt::svc(c);";
+        return true;
+    }
     if (m == "brk" || m == "udf" || m == "hlt") {
         x.res.system = true;
         x.res.code = "rt::trap(c, rt::g_base + " + hx(x.in.addr) + ", \"" + m + "\");";

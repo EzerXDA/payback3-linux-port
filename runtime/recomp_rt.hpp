@@ -48,6 +48,7 @@ using GuestFn = void (*)(Ctx*);
 extern uint64_t g_base;                      // base de carga del .so
 void dispatch(Ctx* c);                       // salta a c->pc (blr/br sin destino conocido)
 void call_import(Ctx* c, uint32_t idx);      // llama al shim del import idx (ver tabla generada)
+void svc(Ctx* c);                            // syscall AArch64 emulada (p. ej. mprotect en mods)
 [[noreturn]] void trap(Ctx* c, uint64_t guest_addr, const char* what);
 
 // ---------------------------------------------------------------- memoria

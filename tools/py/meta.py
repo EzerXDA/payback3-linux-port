@@ -135,9 +135,49 @@ def generar(meta, so, gen):
         print(f"AVISO: usando APK modificado compatible de {cab['version']} (sha256 {so_sha[:12]}…)", file=sys.stderr)
     d, secs = elf(so)
     dyn = nombres_dynsym(so)
+    funciones = list(sec["funciones"])
+
+    # Si el APK modificado usa code-caves sobre funciones GameActivity_* (p. ej. AnimaX Mod 3.0.6),
+    # ajusta los límites de función para que el recompilador traduzca los code-caves completos sin
+    # cortarlos en límites obsoletos ni decodificar las tablas de datos incrustadas.
+    if so_sha != cab["so_sha256"] and palabra(d, secs, 0x115e60) == 0x141169a2:
+        caves_borrar = ((0x5703d8, 0x570504), (0x5705a0, 0x570728), (0x570ccc, 0x571490))
+        def en_cave(addr):
+            return any(lo <= addr < hi for lo, hi in caves_borrar)
+        funciones = [[a, e] for a, e in funciones if not en_cave(int(a, 16))]
+        # Entradas reales de los 9 code-caves del mod (0x570ee0..0x571490 son tablas de datos)
+        mod_funcs = [
+            (0x5703d8, 0x5704a8),
+            (0x5704a8, 0x5704e4),
+            (0x5704e8, 0x570504),
+            (0x5705a0, 0x570728),
+            (0x570720, 0x570728),
+            (0x570ccc, 0x570cf4),
+            (0x570cfc, 0x570d7c),
+            (0x570d7c, 0x570dbc),
+            (0x570dbc, 0x570eb0),
+            (0x570eb0, 0x570ee0),
+        ]
+        # Puntos de retorno dentro de funciones originales a los que saltan los trampolines del mod
+        ret_points = (0x115e64, 0x125258, 0x17cdf8, 0x361d2c, 0x372670, 0x55adbc)
+        existentes = {int(a, 16) for a, _ in funciones}
+        for rp in ret_points:
+            if rp in existentes:
+                continue
+            for a_s, e_s in list(funciones):
+                a_i, e_i = int(a_s, 16), int(e_s, 16)
+                if a_i < rp < e_i:
+                    mod_funcs.append((rp, e_i))
+                    existentes.add(rp)
+                    break
+        for a_i, e_i in mod_funcs:
+            funciones.append([f"{a_i:x}", f"{e_i:x}"])
+        funciones.sort(key=lambda x: (int(x[0], 16), int(x[1], 16)))
+        print(f"AVISO: code-caves del mod mapeados ({len(mod_funcs)} entradas ajustadas)", file=sys.stderr)
+
     os.makedirs(gen, exist_ok=True)
     ficheros = {
-        "entries.tsv": "".join(f"{a}\t{e}\t{nombre_funcion(dyn, int(a, 16))}\n" for a, e in sec["funciones"]),
+        "entries.tsv": "".join(f"{a}\t{e}\t{nombre_funcion(dyn, int(a, 16))}\n" for a, e in funciones),
         "switches.tsv": "".join(f"{b}\t{t}\n" for b, t in sec["saltos"]),
         "hooks.tsv": CABECERA_HOOKS + "".join(f"{a}\t{n}\t{t}\t{palabra(d, secs, int(a, 16)):08x}\n" for a, n, t in sec["enganches"]),
         "target_hot.txt": CABECERA_HOT + "".join(f"{a}\t{n}\n" for a, n in sec["calientes"]),
