@@ -718,7 +718,7 @@ def recuperar_extraccion():
 
 # ---------------------------------------------------------------- recompilar
 ORDEN_META = [sys.executable, "-I", *(["-X", "utf8"] if ES_WINDOWS else []), "{meta}", "generar", "{datos}", "{so}", "{gen}"]
-ORDEN_RECOMP = ["{recomp}", "--hooks={gen}/hooks.tsv", "--hot={gen}/target_hot.txt", "{so}", "{gen}", "emit", "all", "ALL"]
+ORDEN_RECOMP = ["{recomp}", "--allow-missing", "--hooks={gen}/hooks.tsv", "--hot={gen}/target_hot.txt", "{so}", "{gen}", "emit", "all", "ALL"]
 CPU_ARCH_FLAG = "-mfma" if cpu_tiene_fma() else "-msse4.2"
 ORDEN_C = ["{clang}", "-I{inc}", "-O2", "-g", "-DNDEBUG", "-std=gnu++20", "-fPIC", "-ffp-contract=off", "-g0", "-ffile-compilation-dir=.",
            "{opt}", CPU_ARCH_FLAG, "-fno-strict-aliasing", "-fwrapv", "-Wno-unused-label", "-w"]

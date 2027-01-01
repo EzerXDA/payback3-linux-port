@@ -43,6 +43,7 @@ namespace {
 
 bool g_count = false;      // --count: cada función cuenta sus ejecuciones (cobertura + hot.txt, M3 tarea 6)
 bool g_restrict = false;   // --restrict: "rt::Ctx* __restrict c" (experimento de la tarea 6)
+bool g_allow_missing = false; // --allow-missing: permite palabras de datos/parches en APKs modificados
 std::string cparam() { return g_restrict ? "rt::Ctx* __restrict c" : "rt::Ctx* c"; }
 std::string count_stmt(uint64_t a);   // después de hexs()
 struct Hook { std::string name, target, insn; bool used = false; };
@@ -620,7 +621,7 @@ int cmd_emit(Program& P, const std::string& gen, const std::string& name, const 
     std::printf("%s: %zu funciones + %zu entradas secundarias/anidadas, %zu instrucciones, %zu traducidas (%.2f %%), %d ficheros\n", name.c_str(), outs.size(), n_alias, total, ok,
                 total ? 100.0 * ok / total : 0.0, n_files);
     for (auto& [k, c] : miss) std::printf("  falta %5zu  %s\n", c, k.c_str());
-    return miss.empty() ? 0 : 3;
+    return (miss.empty() || g_allow_missing) ? 0 : 3;
 }
 
 // ------------------------------------------------------------------ casos del fuzz (M2)
@@ -726,6 +727,7 @@ int main(int argc, char** argv) {
         else if (a.rfind("--hooks=", 0) == 0) load_hooks(a.substr(8));
         else if (a == "--count") g_count = true;
         else if (a == "--restrict") g_restrict = true;
+        else if (a == "--allow-missing") g_allow_missing = true;
         else if (a.rfind("--ns=", 0) == 0) g_ns = a.substr(5);
         else if (a.rfind("--mem=", 0) == 0) {
             static const std::map<std::string, int> modes = {{"plain", 0}, {"volatile", 1}, {"relaxed", 2}, {"hybrid", 3}};
