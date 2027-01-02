@@ -6,12 +6,16 @@
 #ifdef PB3_HAVE_WEBP
 #include <webp/decode.h>
 #endif
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <vector>
@@ -24,11 +28,8 @@ namespace {
 //   0x537ecc8 (i32) : IMORTAL             (0=Off, 1=On)
 //   0x537eccc (i32) : MUNIÇÃO INFINITA    (0=Off, 1=On)
 //   0x537ec80 (i32) : RENASCER APÓS MORTE (0=Off, 1=On)
-//   0x537ec88 (i32) : SKINS               (0=Normal, 1..3=AnimaX skins)
+//   0x537ec88 (i32) : SKINS               (0=Normal, 1=Flash, 2=Reverse Flash, 3=Zoom)
 //   0x537ec8c (i32) : MODO DE MOVIMENTOS  (0=Normal, 1=AnimaX / Super Jump)
-// Shared control header read by caves 0x5703d8 / 0x5704a8 / 0x5705a0 / 0x570d7c:
-//   0x537ecc0 + 0x14 (u32): magic == 0x4d ('M')
-//   0x537ecc0 + 0x20 (u64): pointer to AnimaxCtx
 constexpr uint64_t kSharedHdrOff    = 0x537ecc0ULL;
 constexpr uint64_t kModSpeedOff     = 0x537ecc0ULL;
 constexpr uint64_t kModImmortalOff  = 0x537ecc8ULL;
@@ -40,6 +41,8 @@ constexpr uint64_t kCustomizePedOff = 0x42885d8ULL;
 constexpr uint64_t kOrigPhysicsOff  = 0x570720ULL;
 constexpr uint64_t kObjectsArrOff   = 0x2fafb38ULL;
 constexpr uint64_t kObjectsAliveOff = 0x5de754ULL;
+constexpr uint64_t kGuestMallocOff  = 0x5b65f0ULL;
+constexpr uint64_t kGuestFreeOff    = 0x5b6600ULL;
 
 // Exact 40-byte particle record read by cave 0x5703d8 -> bl 0x35c70c
 struct alignas(8) AnimaxParticle {
@@ -58,22 +61,21 @@ struct alignas(16) AnimaxParticleBuf {
     AnimaxParticle items[96]; // +0x10
 };
 
-// Exact context struct layout verified directly from caves 0x5703d8, 0x5704a8, 0x5705a0, 0x570d7c:
 struct alignas(16) AnimaxCtx {
     uint8_t  pad0[0xc8];
-    uint64_t player_obj;     // +0xc8 : checked against current ped/object
-    int32_t  anim_speed;     // +0xd0 : animation speed multiplier (cave 0x570d7c)
+    uint64_t player_obj;     // +0xc8
+    int32_t  anim_speed;     // +0xd0
     uint32_t pad1;           // +0xd4
-    float    speed_mult;     // +0xd8 : movement speed multiplier (cave 0x5705a0)
-    float    max_speed;      // +0xdc : max speed clamp (0 disables cave 0x5705a0 so world stays 1x)
-    float    jump_y;         // +0xe0 : vertical jump boost
+    float    speed_mult;     // +0xd8
+    float    max_speed;      // +0xdc
+    float    jump_y;         // +0xe0
     uint32_t jump_mode;      // +0xe4
-    uint64_t particle_buf;   // +0xe8 : pointer to AnimaxParticleBuf (cave 0x5703d8)
+    uint64_t particle_buf;   // +0xe8
     int32_t  substeps;       // +0xf0
     float    dir_x;          // +0xf4
     float    dir_z;          // +0xf8
     uint32_t use_dir;        // +0xfc
-    float    fov_boost;      // +0x100: dynamic FOV boost in degrees (cave 0x5704a8)
+    float    fov_boost;      // +0x100
     uint8_t  pad2[0x40];
 };
 static_assert(offsetof(AnimaxCtx, player_obj) == 0xc8);
@@ -91,154 +93,12 @@ AnimaxParticleBuf g_pbuf{};
 
 std::atomic<bool> g_detected{false};
 std::atomic<bool> g_flash_on{false};
-std::atomic<int>  g_speed_tier{5};   // 0=3x, 1=6x, 2=10x, 3=14x, 4=18x, 5=24x (default: 24x from APK!)
+std::atomic<int>  g_speed_tier{5};   // 0=3x, 1=6x, 2=10x, 3=14x, 4=18x, 5=24x (default: 24x!)
 std::atomic<bool> g_super_jump{false};
-std::atomic<int>  g_trail_mode{0};   // 0=Dinamico(APK), 1=Vermelho(Reverso), 2=Amarelo(Flash), 3=Azul(Zoom), 4=Roxo(24x), 5=Off
-std::atomic<int>  g_time_mode{0};    // 0=Normal, 1=Camera Lenta (25%), 2=Tempo Parado (Flash Time!)
-
-constexpr const char* kTimeNames[3] = {"Normal (100%)", "Camera Lenta (20%)", "Tempo Parado (Estatua!)"};
-
-struct FrozenObj {
-    uint64_t ptr = 0;
-    bool is_ped = false;
-    float x = 0, y = 0, z = 0;
-    float vx = 0, vy = 0, vz = 0;
-    float anim[10]{}; // ONLY the 10 verified ped animation floats from 0x125254!
-};
-constexpr uint64_t kPedAnimOffs[10] = {
-    0x558, 0x55c, 0x560, 0x564, 0x568, 0x56c, 0x5a8, 0x5c4, 0x5c8, 0x5cc
-};
-constexpr int kMaxFrozen = 1024;
-FrozenObj g_frozen[kMaxFrozen];
-int g_last_time_mode = 0;
-
-static bool is_ped_object(uint64_t obj) {
-    if (!obj) return false;
-    uint64_t type = rt::ld<uint64_t>(obj + 0x18ULL);
-    if (type < 0x10000ULL || (type & 7ULL) != 0ULL) return false;
-    return rt::ld<uint8_t>(type + 0x41ULL) == 1u;
-}
-
-static void capture_frozen(FrozenObj& fr, uint64_t obj) {
-    fr.ptr    = obj;
-    fr.is_ped = is_ped_object(obj);
-    fr.x      = rt::ld<float>(obj + 0x1ccULL);
-    fr.y      = rt::ld<float>(obj + 0x1d0ULL);
-    fr.z      = rt::ld<float>(obj + 0x1d4ULL);
-    fr.vx     = rt::ld<float>(obj + 0x210ULL);
-    fr.vy     = rt::ld<float>(obj + 0x214ULL);
-    fr.vz     = rt::ld<float>(obj + 0x218ULL);
-    if (fr.is_ped) {
-        for (int k = 0; k < 10; ++k) fr.anim[k] = rt::ld<float>(obj + kPedAnimOffs[k]);
-    }
-}
-
-static void enforce_statue(const FrozenObj& fr, uint64_t obj) {
-    // ONLY touch verified position, velocity, and ped animation floats (NEVER pointers in 0x000..0x0a7!)
-    rt::st<float>(obj + 0x1ccULL, fr.x);
-    rt::st<float>(obj + 0x1d0ULL, fr.y);
-    rt::st<float>(obj + 0x1d4ULL, fr.z);
-    rt::st<float>(obj + 0xa8ULL,  fr.x);
-    rt::st<float>(obj + 0xacULL,  fr.y);
-    rt::st<float>(obj + 0xb0ULL,  fr.z);
-    rt::st<float>(obj + 0x210ULL, 0.0f);
-    rt::st<float>(obj + 0x214ULL, 0.0f);
-    rt::st<float>(obj + 0x218ULL, 0.0f);
-    if (fr.is_ped) {
-        rt::st<uint8_t>(obj + 0x554ULL, 1u); // native 0x125290 anim skip flag!
-        for (int k = 0; k < 10; ++k) rt::st<float>(obj + kPedAnimOffs[k], fr.anim[k]);
-    }
-}
-
-static void clear_frozen_restore() {
-    for (int i = 0; i < kMaxFrozen; ++i) {
-        uint64_t p = g_frozen[i].ptr;
-        if (p) {
-            if (g_frozen[i].is_ped) rt::st<uint8_t>(p + 0x554ULL, 0u);
-            rt::st<float>(p + 0x210ULL, g_frozen[i].vx);
-            rt::st<float>(p + 0x214ULL, g_frozen[i].vy);
-            rt::st<float>(p + 0x218ULL, g_frozen[i].vz);
-            g_frozen[i].ptr = 0;
-        }
-    }
-}
-
-static void update_time_dilation(uint64_t player_obj, bool post_pass) {
-    const int mode = g_time_mode.load();
-    if (mode == 0) {
-        if (g_last_time_mode != 0) {
-            clear_frozen_restore();
-            g_last_time_mode = 0;
-        }
-        return;
-    }
-
-    const uint64_t player_veh = player_obj ? rt::ld<uint64_t>(player_obj + 0x648ULL) : 0ULL;
-    const uint64_t arr = rt::g_base + kObjectsArrOff;
-    int alive = rt::ld<int32_t>(rt::g_base + kObjectsAliveOff);
-    if (alive <= 0 || alive > kMaxFrozen) alive = 512;
-
-    const bool mode_changed = (!post_pass && mode != g_last_time_mode);
-    if (!post_pass) g_last_time_mode = mode;
-
-    constexpr float kSlowScale = 0.20f; // smooth 20% slow-mo at full 60 FPS!
-
-    for (int i = 0; i < alive; ++i) {
-        uint64_t obj = rt::ld<uint64_t>(arr + static_cast<uint64_t>(i) * 8ULL);
-        if (!obj || obj == player_obj || (player_veh && obj == player_veh)) {
-            g_frozen[i].ptr = 0;
-            continue;
-        }
-        if (rt::ld<uint64_t>(obj + 0x648ULL) == player_obj) {
-            g_frozen[i].ptr = 0;
-            continue;
-        }
-
-        auto& fr = g_frozen[i];
-        if (mode_changed || fr.ptr != obj) {
-            capture_frozen(fr, obj);
-        }
-
-        if (mode == 2) {
-            // TIME STOP: 100% safe statue-frozen
-            enforce_statue(fr, obj);
-        } else if (mode == 1 && !post_pass) {
-            // SMOOTH SLOW-MO (20%): blend ONLY verified pos & ped anim floats!
-            float nx = rt::ld<float>(obj + 0x1ccULL);
-            float ny = rt::ld<float>(obj + 0x1d0ULL);
-            float nz = rt::ld<float>(obj + 0x1d4ULL);
-            float dx = nx - fr.x, dy = ny - fr.y, dz = nz - fr.z;
-            if (std::isfinite(dx) && std::isfinite(dy) && std::isfinite(dz) && (dx * dx + dy * dy + dz * dz < 400.0f)) {
-                fr.x += dx * kSlowScale;
-                fr.y += dy * kSlowScale;
-                fr.z += dz * kSlowScale;
-                rt::st<float>(obj + 0x1ccULL, fr.x);
-                rt::st<float>(obj + 0x1d0ULL, fr.y);
-                rt::st<float>(obj + 0x1d4ULL, fr.z);
-                rt::st<float>(obj + 0xa8ULL,  fr.x);
-                rt::st<float>(obj + 0xacULL,  fr.y);
-                rt::st<float>(obj + 0xb0ULL,  fr.z);
-            } else {
-                fr.x = nx; fr.y = ny; fr.z = nz;
-            }
-            fr.vx = rt::ld<float>(obj + 0x210ULL);
-            fr.vy = rt::ld<float>(obj + 0x214ULL);
-            fr.vz = rt::ld<float>(obj + 0x218ULL);
-            if (fr.is_ped) {
-                for (int k = 0; k < 10; ++k) {
-                    float cur = rt::ld<float>(obj + kPedAnimOffs[k]);
-                    float d = cur - fr.anim[k];
-                    if (std::isfinite(cur) && std::isfinite(d) && std::fabs(d) < 4.0f) {
-                        fr.anim[k] += d * kSlowScale;
-                        rt::st<float>(obj + kPedAnimOffs[k], fr.anim[k]);
-                    } else {
-                        fr.anim[k] = cur;
-                    }
-                }
-            }
-        }
-    }
-}
+std::atomic<int>  g_trail_mode{0};   // 0=Dinamico, 1=Vermelho(Reverso), 2=Amarelo(Flash), 3=Azul(Zoom), 4=Roxo(24x), 5=Off
+std::atomic<int>  g_time_mode{0};    // 0=Normal, 1=Camera Lenta (25%), 2=Tempo Parado (100% Estatua!)
+std::atomic<uint64_t> g_cur_player{0};
+std::atomic<bool> g_hooks_wired{false};
 
 constexpr int   kNumTiers = 6;
 constexpr float kSpeedTiers[kNumTiers] = {3.0f, 6.0f, 10.0f, 14.0f, 18.0f, 24.0f};
@@ -248,13 +108,309 @@ constexpr const char* kTrailNames[6] = {
     "Dinamico (por velocidade)", "Vermelho (Flash Reverso)", "Amarelo (Flash)",
     "Azul (Zoom)", "Roxo (24x Speed Force)", "Desligado"
 };
+constexpr const char* kTimeNames[3] = {"Normal (100%)", "Camera Lenta (25%)", "Tempo Parado (100% Estatua!)"};
+
+// ---------------- 3D Flash / Reverse Flash / Zoom Skins loaded from user's libANIMAXMODS.so ----------------
+struct SkinMesh {
+    std::vector<uint8_t> verts; // 36 bytes per vertex (sk_v)
+    std::vector<uint8_t> tris;  // 6 bytes per triangle (sk_t)
+    uint32_t nverts = 0;
+    uint32_t ntris = 0;
+};
+SkinMesh g_skins[4]; // index 1=Flash, 2=Reverse Flash, 3=Zoom
+bool g_skins_loaded = false;
+
+static bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) return false;
+    auto sz = f.tellg();
+    if (sz <= 0) return false;
+    out.resize(static_cast<size_t>(sz));
+    f.seekg(0, std::ios::beg);
+    return static_cast<bool>(f.read(reinterpret_cast<char*>(out.data()), sz));
+}
+
+static bool load_skins_from_mod_so(const std::string& assets_dir) {
+    std::filesystem::path mod_so = std::filesystem::path(assets_dir).parent_path() / "libANIMAXMODS.so";
+    std::vector<uint8_t> elf;
+    if (!read_file_bytes(mod_so.string(), elf) || elf.size() < 64) return false;
+    if (elf[0] != 0x7f || elf[1] != 'E' || elf[2] != 'L' || elf[3] != 'F') return false;
+
+    uint64_t phoff = 0;
+    uint16_t phentsize = 0, phnum = 0;
+    std::memcpy(&phoff, elf.data() + 32, 8);
+    std::memcpy(&phentsize, elf.data() + 54, 2);
+    std::memcpy(&phnum, elf.data() + 56, 2);
+
+    struct Seg { uint64_t vaddr, filesz, off; };
+    std::vector<Seg> segs;
+    for (uint16_t i = 0; i < phnum; ++i) {
+        uint64_t p = phoff + static_cast<uint64_t>(i) * phentsize;
+        if (p + 56 > elf.size()) break;
+        uint32_t p_type = 0;
+        uint64_t p_off = 0, p_vaddr = 0, p_filesz = 0;
+        std::memcpy(&p_type, elf.data() + p, 4);
+        std::memcpy(&p_off, elf.data() + p + 8, 8);
+        std::memcpy(&p_vaddr, elf.data() + p + 16, 8);
+        std::memcpy(&p_filesz, elf.data() + p + 32, 8);
+        if (p_type == 1) segs.push_back({p_vaddr, p_filesz, p_off});
+    }
+
+    auto copy_vaddr = [&](uint64_t va, size_t len, std::vector<uint8_t>& dst) -> bool {
+        for (const auto& s : segs) {
+            if (va >= s.vaddr && (va - s.vaddr) + len <= s.filesz) {
+                uint64_t fo = s.off + (va - s.vaddr);
+                if (fo + len <= elf.size()) {
+                    dst.assign(elf.begin() + fo, elf.begin() + fo + len);
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    // Exact mesh addresses & counts verified in sk_calc (0x4c4500..0x4c4588) of libANIMAXMODS.so v3.0.6-187:
+    struct Spec { uint64_t v_va, t_va; uint32_t nv, nt; };
+    static constexpr Spec kSpecs[3] = {
+        {0x43faf8ULL, 0x47b720ULL, 0x0d8aU, 0x11aeU}, // Skin 1: Flash (3466 verts, 4526 tris)
+        {0x3fb59cULL, 0x46d620ULL, 0x1e5fU, 0x2580U}, // Skin 2: Reverse Flash (7775 verts, 9600 tris)
+        {0x3aef28ULL, 0x45e260ULL, 0x21f5U, 0x28a0U}, // Skin 3: Zoom (8693 verts, 10400 tris)
+    };
+
+    int ok = 0;
+    for (int i = 0; i < 3; ++i) {
+        auto& sm = g_skins[i + 1];
+        if (copy_vaddr(kSpecs[i].v_va, static_cast<size_t>(kSpecs[i].nv) * 36u, sm.verts) &&
+            copy_vaddr(kSpecs[i].t_va, static_cast<size_t>(kSpecs[i].nt) * 6u, sm.tris)) {
+            sm.nverts = kSpecs[i].nv;
+            sm.ntris  = kSpecs[i].nt;
+            ++ok;
+        }
+    }
+    g_skins_loaded = (ok == 3);
+    return g_skins_loaded;
+}
+
+static uint64_t guest_malloc(rt::Ctx* c, uint64_t sz) {
+    rt::Ctx saved = *c;
+    rt::call(c, rt::g_base + kGuestMallocOff, sz);
+    uint64_t ptr = c->x[0];
+    *c = saved;
+    return ptr;
+}
+
+static void guest_free(rt::Ctx* c, uint64_t ptr) {
+    if (!ptr) return;
+    rt::Ctx saved = *c;
+    rt::call(c, rt::g_base + kGuestFreeOff, ptr);
+    *c = saved;
+}
+
+// Direct C++ port of sk_calc (0x4c4500..0x4c52b0) replacing MeshOut* slot 1 with the real 3D suit
+static void apply_3d_skin_mesh(rt::Ctx* c, uint64_t mesh_out, int32_t skin_id) {
+    if (!g_skins_loaded || !mesh_out || skin_id < 1 || skin_id > 3) return;
+    const auto& sm = g_skins[skin_id];
+    if (sm.nverts == 0 || sm.ntris == 0) return;
+
+    // Exact safety guards from sk_calc (0x4c4590..0x4c45b8):
+    if (rt::ld<uint64_t>(mesh_out + 0x00ULL) == 0) return;
+    uint64_t t0 = rt::ld<uint64_t>(mesh_out + 0xa0ULL);
+    if (t0 == 0) return;
+    if (rt::ld<uint64_t>(mesh_out + 0x140ULL) < 0x6cULL) return;
+    if (rt::ld<int32_t>(mesh_out + 0x1e0ULL) < 1) return;
+    if (rt::ld<uint8_t>(mesh_out + 0x280ULL) != 0) return;
+
+    const uint64_t v_bytes  = static_cast<uint64_t>(sm.nverts) * 36ULL;
+    const uint64_t sv_bytes = static_cast<uint64_t>(sm.nverts) * 20ULL;
+    const uint64_t t_bytes  = static_cast<uint64_t>(sm.ntris)  * 6ULL;
+
+    uint64_t v_buf  = guest_malloc(c, v_bytes);
+    uint64_t sv_buf = guest_malloc(c, sv_bytes);
+    uint64_t t_buf  = guest_malloc(c, t_bytes);
+    uint64_t st_buf = guest_malloc(c, t_bytes);
+    if (!v_buf || !sv_buf || !t_buf || !st_buf) {
+        guest_free(c, v_buf);
+        guest_free(c, sv_buf);
+        guest_free(c, t_buf);
+        guest_free(c, st_buf);
+        return;
+    }
+
+    // Copy 36-byte skinned vertices & 6-byte triangle indices directly into guest buffers
+    std::memcpy(reinterpret_cast<void*>(v_buf), sm.verts.data(), v_bytes);
+    std::memcpy(reinterpret_cast<void*>(t_buf), sm.tris.data(), t_bytes);
+    std::memcpy(reinterpret_cast<void*>(st_buf), sm.tris.data(), t_bytes);
+
+    // Build 20-byte shadow vertices exactly as in sk_calc @ 0x4c5100..0x4c5154
+    const uint8_t* src = sm.verts.data();
+    uint8_t* dst = reinterpret_cast<uint8_t*>(sv_buf);
+    for (uint32_t i = 0; i < sm.nverts; ++i) {
+        const uint8_t* v = src + static_cast<size_t>(i) * 36u;
+        uint8_t* d = dst + static_cast<size_t>(i) * 20u;
+        std::memcpy(d + 0x00, v + 0x00, 12); // pos x,y,z
+        d[0x0c] = v[0x14];
+        d[0x0d] = v[0x15];
+        d[0x0e] = v[0x16];
+        d[0x0f] = 0;
+        d[0x10] = v[0x1f];
+        d[0x11] = v[0x23];
+        d[0x12] = 0;
+        d[0x13] = 0;
+    }
+
+    // Free previous slot 1..4 buffers (exact sequence @ 0x4c5158..0x4c5234)
+    guest_free(c, rt::ld<uint64_t>(mesh_out + 0x08ULL));
+    guest_free(c, rt::ld<uint64_t>(mesh_out + 0xa8ULL));
+    guest_free(c, rt::ld<uint64_t>(mesh_out + 0x10ULL));
+    guest_free(c, rt::ld<uint64_t>(mesh_out + 0xb0ULL));
+    guest_free(c, rt::ld<uint64_t>(mesh_out + 0x18ULL));
+    guest_free(c, rt::ld<uint64_t>(mesh_out + 0xb8ULL));
+    guest_free(c, rt::ld<uint64_t>(mesh_out + 0x20ULL));
+    guest_free(c, rt::ld<uint64_t>(mesh_out + 0xc0ULL));
+
+    // Clear slots 2 & 4
+    rt::st<uint64_t>(mesh_out + 0x10ULL, 0ULL);
+    rt::st<uint64_t>(mesh_out + 0xb0ULL, 0ULL);
+    rt::st<uint64_t>(mesh_out + 0x150ULL, 0ULL);
+    rt::st<uint32_t>(mesh_out + 0x1e8ULL, 0u);
+    rt::st<uint32_t>(mesh_out + 0x238ULL, 0u);
+
+    rt::st<uint64_t>(mesh_out + 0x20ULL, 0ULL);
+    rt::st<uint64_t>(mesh_out + 0xc0ULL, 0ULL);
+    rt::st<uint64_t>(mesh_out + 0x160ULL, 0ULL);
+    rt::st<uint32_t>(mesh_out + 0x1f0ULL, 0u);
+    rt::st<uint32_t>(mesh_out + 0x240ULL, 0u);
+
+    // Install real 3D suit in slot 1 (TexGroupAnimaXS) + shadow mesh in slot 3 (exact @ 0x4c5248..0x4c5298)
+    rt::st<uint64_t>(mesh_out + 0x08ULL,  v_buf);
+    rt::st<uint64_t>(mesh_out + 0xa8ULL,  t_buf);
+    rt::st<uint64_t>(mesh_out + 0x148ULL, v_bytes);
+    rt::st<uint32_t>(mesh_out + 0x1e4ULL, sm.ntris);
+    rt::st<uint32_t>(mesh_out + 0x234ULL, sm.ntris);
+
+    rt::st<uint64_t>(mesh_out + 0x18ULL,  sv_buf);
+    rt::st<uint64_t>(mesh_out + 0xb8ULL,  st_buf);
+    rt::st<uint64_t>(mesh_out + 0x158ULL, sv_bytes);
+    rt::st<uint32_t>(mesh_out + 0x1ecULL, sm.ntris);
+    rt::st<uint32_t>(mesh_out + 0x23cULL, sm.ntris);
+
+    // Hide base ped head/body geometry in slot 0 so only the full 3D Flash suit renders!
+    rt::st<uint32_t>(t0 + 0ULL, 0u);
+    rt::st<uint16_t>(t0 + 4ULL, 0u);
+    rt::st<uint64_t>(mesh_out + 0x140ULL, 0x6cULL);
+    rt::st<uint32_t>(mesh_out + 0x1e0ULL, 1u);
+    rt::st<uint32_t>(mesh_out + 0x230ULL, 1u);
+    rt::st<uint32_t>(mesh_out + 0x5b0ULL, 0u);
+}
+
+// ---------------- Native Recompiler Hooks (exact equivalents of dil_loop, dil_anim, sk_calc!) ----------------
+float g_phys_acc[2048]{};
+float g_anim_acc[2048]{};
+
+static bool is_player_or_mount(uint64_t obj, uint64_t player) {
+    if (!obj || !player) return false;
+    if (obj == player) return true;
+    uint64_t pveh = rt::ld<uint64_t>(player + 0x648ULL);
+    if (pveh && obj == pveh) return true;
+    uint64_t oveh = rt::ld<uint64_t>(obj + 0x648ULL);
+    if (oveh && (oveh == player || (pveh && oveh == pveh))) return true;
+    return false;
+}
+
+// Hook at 0x570720 (destino = "ret"): exact native physics simulation gate (dil_loop)!
+// Freezes cars, wheels, bullets, dying/falling NPCs 100% solid in Time Stop, and 25% Slow-Mo!
+bool hook_cb_phys(rt::Ctx* c) {
+    const int mode = g_time_mode.load(std::memory_order_relaxed);
+    if (mode == 0) return false;
+    const uint32_t idx = static_cast<uint32_t>(c->x[0]);
+    if (idx >= 2048u) return false;
+    const uint64_t obj = rt::ld<uint64_t>(rt::g_base + kObjectsArrOff + static_cast<uint64_t>(idx) * 8ULL);
+    if (!obj) return false;
+    const uint64_t player = g_cur_player.load(std::memory_order_relaxed);
+    if (is_player_or_mount(obj, player)) return false;
+
+    if (mode == 2) return true; // TIME STOP: skip physics 100% (cars, wheels, falling dead NPCs frozen solid!)
+    // SLOW-MO (25%): advance 1 out of every 4 simulation ticks
+    g_phys_acc[idx] += 0.25f;
+    if (g_phys_acc[idx] < 1.0f) return true;
+    g_phys_acc[idx] -= 1.0f;
+    return false;
+}
+
+// Hook at 0x570d7c (destino = "ret"): exact native ped animation gate (dil_anim)!
+// Freezes all NPC bones/limbs/head/death-fall 100% solid in Time Stop, and 25% Slow-Mo!
+bool hook_cb_anim(rt::Ctx* c) {
+    const int mode = g_time_mode.load(std::memory_order_relaxed);
+    if (mode == 0) return false;
+    const uint64_t ped = c->x[0];
+    const uint64_t player = g_cur_player.load(std::memory_order_relaxed);
+    if (!ped || is_player_or_mount(ped, player)) return false;
+
+    if (mode == 2) return true; // TIME STOP: skip ped skeletal animation 100%!
+    // SLOW-MO (25%): fractional tick accumulator exactly like dil_anim @ 0x4c3ac0!
+    const uint32_t slot = static_cast<uint32_t>((ped >> 6) & 2047ULL);
+    const int32_t ticks = static_cast<int32_t>(c->x[1]);
+    if (ticks <= 0) return true;
+    g_anim_acc[slot] += static_cast<float>(ticks) * 0.25f;
+    int32_t out_ticks = static_cast<int32_t>(g_anim_acc[slot]);
+    g_anim_acc[slot] -= static_cast<float>(out_ticks);
+    if (out_ticks <= 0) return true;
+    c->x[1] = static_cast<uint64_t>(out_ticks);
+    return false;
+}
+
+// Hook at 0x14b794 (after bl 0x146668 in gameplay): x19 = ped, w20 = lod, sp + 0x38 = MeshOut*
+bool hook_cb_skin_play(rt::Ctx* c) {
+    if (!g_skins_loaded || !rt::g_base) return false;
+    const int32_t skin = rt::ld<int32_t>(rt::g_base + kModSkinOff);
+    if (skin < 1 || skin > 3) return false;
+    const uint64_t ped = c->x[19];
+    const uint32_t lod = static_cast<uint32_t>(c->x[20]);
+    if (lod > 8u) return false;
+    const uint64_t player = g_cur_player.load(std::memory_order_relaxed);
+    const uint64_t cust   = rt::ld<uint64_t>(rt::g_base + kCustomizePedOff);
+    if (ped != player && ped != cust) return false;
+    apply_3d_skin_mesh(c, c->sp + 0x38ULL, skin);
+    return false;
+}
+
+// Hook at 0x130df4 (after bl 0x146668 in Customize): w27 = lod, sp + 0x38 = MeshOut*
+bool hook_cb_skin_cust(rt::Ctx* c) {
+    if (!g_skins_loaded || !rt::g_base) return false;
+    const int32_t skin = rt::ld<int32_t>(rt::g_base + kModSkinOff);
+    if (skin < 1 || skin > 3) return false;
+    const uint32_t lod = static_cast<uint32_t>(c->x[27]);
+    if (lod > 8u) return false;
+    apply_3d_skin_mesh(c, c->sp + 0x38ULL, skin);
+    return false;
+}
+
+static void wire_native_hooks() {
+#ifndef _WIN32
+    using HookFn = bool (*)(rt::Ctx*);
+    auto bind = [](const char* sym, HookFn fn) -> bool {
+        void* p = dlsym(RTLD_DEFAULT, sym);
+        if (!p) return false;
+        *reinterpret_cast<HookFn*>(p) = fn;
+        return true;
+    };
+    int n = 0;
+    n += bind("hook_animax_phys", hook_cb_phys) ? 1 : 0;
+    n += bind("hook_animax_anim", hook_cb_anim) ? 1 : 0;
+    n += bind("hook_animax_skin_play", hook_cb_skin_play) ? 1 : 0;
+    n += bind("hook_animax_skin_cust", hook_cb_skin_cust) ? 1 : 0;
+    if (n > 0) {
+        g_hooks_wired.store(true);
+        std::fprintf(stderr, "[animax] %d/4 hooks nativos conectados no libpb3.so (dil_loop + dil_anim + sk_calc 3D)!\n", n);
+    }
+#endif
+}
 
 static uint32_t lightning_color_for(int trail_mode, float spd_mult) {
     if (trail_mode == 1) return 0xffff2420U; // Vermelho Flash Reverso
     if (trail_mode == 2) return 0xffffd43aU; // Amarelo Flash
     if (trail_mode == 3) return 0xff35c8ffU; // Azul Zoom
     if (trail_mode == 4) return 0xffc27bffU; // Roxo Speed Force
-    // Dynamic rb_cor exact palette from libANIMAXMODS.so!
     if (spd_mult <= 6.0f)  return 0xffffd43aU;
     if (spd_mult <= 10.0f) return 0xffff8a1fU;
     if (spd_mult <= 14.0f) return 0xffff3b30U;
@@ -262,7 +418,7 @@ static uint32_t lightning_color_for(int trail_mode, float spd_mult) {
     return 0xffc27bffU;
 }
 
-// ---------------- OGG Audio Loader (uses already-linked libvorbisfile) ----------------
+// ---------------- OGG Audio Loader ----------------
 struct Clip {
     std::vector<int16_t> samples; // 48kHz stereo S16LE
 };
@@ -340,6 +496,7 @@ uint32_t g_rng = 0x1337beefU;
 int32_t g_last_menu_speed = 0;
 int32_t g_last_menu_skin = 0;
 int32_t g_last_menu_move = 0;
+uint64_t g_last_skin_ped = 0;
 int16_t g_max_hp = 100;
 bool    g_has_safe_pos = false;
 bool    g_was_dead = false;
@@ -375,21 +532,10 @@ static void set_flash_state(bool v, bool sync_menu) {
 
 static void refresh_ped_skin_cache(uint64_t ped) {
     if (!ped) return;
-    // Same exact cache flush performed by skin_poll in libANIMAXMODS.so!
     if (rt::ld<uint8_t>(ped + 0xa84ULL) != 0) {
         rt::st<uint64_t>(ped + 0xb08ULL, 0ULL);
         rt::st<uint8_t>(ped + 0xb10ULL, 0u);
     }
-}
-
-static bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) return false;
-    auto sz = f.tellg();
-    if (sz <= 0) return false;
-    out.resize(static_cast<size_t>(sz));
-    f.seekg(0, std::ios::beg);
-    return static_cast<bool>(f.read(reinterpret_cast<char*>(out.data()), sz));
 }
 
 } // namespace
@@ -420,7 +566,6 @@ void play_intro(const std::string& assets_dir, int width, int height, bool fulls
         fx_rgba = WebPDecodeRGBA(fx_webp.data(), fx_webp.size(), &fw_img, &fh_img);
     }
 
-    // Load intro audio clips (launch, pass, estrondo)
     Clip c_launch, c_pass, c_boom;
     load_ogg_48k_stereo(dir + "/launch.ogg", c_launch);
     load_ogg_48k_stereo(dir + "/pass.ogg", c_pass);
@@ -429,9 +574,8 @@ void play_intro(const std::string& assets_dir, int width, int height, bool fulls
     const bool had_audio = (SDL_WasInit(SDL_INIT_AUDIO) != 0);
     if (!had_audio) SDL_InitSubSystem(SDL_INIT_AUDIO);
 
-    SDL_AudioStream* astream = nullptr;
     SDL_AudioSpec spec{SDL_AUDIO_S16LE, 2, 48000};
-    astream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+    SDL_AudioStream* astream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
     if (astream) SDL_ResumeAudioStreamDevice(astream);
 
     auto push_clip = [&](const Clip& cl) {
@@ -518,7 +662,6 @@ void play_intro(const std::string& assets_dir, int width, int height, bool fulls
         SDL_GetRenderOutputSize(ren, &rw, &rh);
         const float W = static_cast<float>(rw), H = static_cast<float>(rh);
 
-        // Deep Speed-Force background with subtle red/gold pulse on passes
         float pulse = 0.0f;
         if (cur >= 8 && cur <= 20) pulse = 1.0f - std::fabs(cur - 14.0f) / 6.0f;
         if (cur >= 45 && cur <= 60) pulse = std::max(pulse, 1.0f - std::fabs(cur - 52.0f) / 8.0f);
@@ -529,7 +672,6 @@ void play_intro(const std::string& assets_dir, int width, int height, bool fulls
                                static_cast<Uint8>(16 + pulse * 10), 255);
         SDL_RenderClear(ren);
 
-        // Horizontal speed-force streaks
         SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_ADD);
         for (int s = 0; s < 14; ++s) {
             float y = H * (0.10f + 0.80f * std::fmod(s * 0.271f + cur * 0.017f, 1.0f));
@@ -541,7 +683,6 @@ void play_intro(const std::string& assets_dir, int width, int height, bool fulls
             SDL_RenderFillRect(ren, &bar);
         }
 
-        // Draw Flash afterimages (last 4 frames) + current frame from corpos.webp!
         auto draw_body = [&](int idx, Uint8 alpha, Uint8 r, Uint8 g, Uint8 b) {
             if (idx < 0 || idx >= nframes) return;
             const auto& f = frames[idx];
@@ -563,7 +704,6 @@ void play_intro(const std::string& assets_dir, int width, int height, bool fulls
         }
         draw_body(cur, 255, 255, 255, 255);
 
-        // Overlay additive lightning sprites from fx.webp near the Flash!
         if (tex_fx) {
             const auto& f = frames[cur];
             float cx = W * 0.5f + f.nx * (H * 0.52f);
@@ -579,7 +719,6 @@ void play_intro(const std::string& assets_dir, int width, int height, bool fulls
             SDL_RenderTexture(ren, tex_fx, &fsrc, &fdst);
         }
 
-        // Fade out cleanly in the last 350ms
         if (elapsed > total_ms - 350.0) {
             float t = static_cast<float>((elapsed - (total_ms - 350.0)) / 350.0);
             SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
@@ -603,13 +742,15 @@ void play_intro(const std::string& assets_dir, int width, int height, bool fulls
 
 void init(const std::string& assets_dir) {
     if (!rt::g_base) return;
-    // Exact signature of AnimaX 3.0.6 modded libpayback3.so at 0x115e60: b 0x5704e8 (0x141169a2)
     uint32_t insn = rt::ld<uint32_t>(rt::g_base + 0x115e60ULL);
     if (insn != 0x141169a2U) return;
 
     g_detected.store(true);
     std::memset(&g_ctx, 0, sizeof(g_ctx));
     std::memset(&g_pbuf, 0, sizeof(g_pbuf));
+
+    const bool skins_ok = load_skins_from_mod_so(assets_dir);
+    wire_native_hooks();
 
     const std::string dir = assets_dir + "/animax";
     int ok = 0;
@@ -623,10 +764,10 @@ void init(const std::string& assets_dir) {
     if (ok > 0) g_sfx_ready.store(true);
 
     std::fprintf(stderr,
-        "[animax] Mod AnimaX 3.0.6 detectado! (%d/7 áudios OGG carregados)\n"
-        "[animax] Aba Pausa > MODS 100%% integrada! (Super Velocidade 24x, Imortal, Munição Infinita, Renascer, Skins, Movimentos)\n"
-        "[animax] Atalhos: F5 / L3 = Flash ON/OFF | F6 = Velocidade (3x..24x) | F7 = Super Pulo | F8 = Cor dos Raios | F9 = Camera Lenta/Parar Tempo | F10 = Parar Tempo\n",
-        ok);
+        "[animax] Mod AnimaX 3.0.6 detectado! (%d/7 audios OGG | Skins 3D Flash/Reverso/Zoom: %s)\n"
+        "[animax] Aba Pausa > MODS 100%% nativa (Super Velocidade 24x, Imortal, Municao Infinita, Renascer, Skins 3D, Movimentos)\n"
+        "[animax] Atalhos: F5/L3=Flash | F6=Vel(3x..24x) | F7=Super Pulo | F8=Raios | F9=Camera Lenta/Parar Tempo | F10=Parar Tempo\n",
+        ok, skins_ok ? "CARREGADAS (3/3)" : "nao encontradas");
 }
 
 bool detected() { return g_detected.load(); }
@@ -662,6 +803,8 @@ bool on_key_down(SDL_Scancode sc) {
     if (sc == SDL_SCANCODE_F9) {
         int next = (g_time_mode.load() + 1) % 3;
         g_time_mode.store(next);
+        std::memset(g_phys_acc, 0, sizeof(g_phys_acc));
+        std::memset(g_anim_acc, 0, sizeof(g_anim_acc));
         play_clip(next == 0 ? g_zap[2] : (next == 2 ? g_estrondo : g_launch), 0.65f);
         std::fprintf(stderr, "[animax] Dilatacao do Tempo: %s\n", kTimeNames[next]);
         return true;
@@ -669,8 +812,10 @@ bool on_key_down(SDL_Scancode sc) {
     if (sc == SDL_SCANCODE_F10) {
         int next = (g_time_mode.load() == 2) ? 0 : 2;
         g_time_mode.store(next);
+        std::memset(g_phys_acc, 0, sizeof(g_phys_acc));
+        std::memset(g_anim_acc, 0, sizeof(g_anim_acc));
         play_clip(next == 2 ? g_estrondo : g_zap[2], 0.70f);
-        std::fprintf(stderr, "[animax] Tempo Parado (Flash Time): %s\n", next == 2 ? "PAUSADO!" : "NORMAL");
+        std::fprintf(stderr, "[animax] Tempo Parado (Flash Time): %s\n", next == 2 ? "100% PARADO!" : "NORMAL");
         return true;
     }
     return false;
@@ -687,9 +832,10 @@ bool on_pad_down(SDL_GamepadButton btn, bool on_foot) {
 
 void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool moving_input, float dt) {
     if (!g_detected.load() || !rt::g_base) return;
+    g_cur_player.store(player_obj, std::memory_order_relaxed);
     const uint64_t hdr = rt::g_base + kSharedHdrOff;
 
-    // 1) Sync all 6 options from the in-game Pause -> MODS menu!
+    // 1) Sync all 6 options from the in-game Pause -> MODS menu
     const int32_t menu_speed    = rt::ld<int32_t>(rt::g_base + kModSpeedOff);
     const int32_t menu_immortal = rt::ld<int32_t>(rt::g_base + kModImmortalOff);
     const int32_t menu_inf_ammo = rt::ld<int32_t>(rt::g_base + kModInfAmmoOff);
@@ -706,33 +852,34 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
         g_super_jump.store(menu_move != 0);
         std::fprintf(stderr, "[animax] Menu MODS -> Modo de Movimentos: %s\n", menu_move ? "AnimaX (Super Pulo ON)" : "Normal");
     }
-    if (menu_skin != g_last_menu_skin) {
+    // Trigger 3D skin rebuild whenever skin changes OR a new player_obj spawns while a Flash skin is active!
+    if (menu_skin != g_last_menu_skin || (menu_skin > 0 && player_obj != 0 && player_obj != g_last_skin_ped)) {
+        const bool changed = (menu_skin != g_last_menu_skin);
         g_last_menu_skin = menu_skin;
+        g_last_skin_ped = player_obj;
         refresh_ped_skin_cache(player_obj);
         refresh_ped_skin_cache(rt::ld<uint64_t>(rt::g_base + kCustomizePedOff));
-        // Automatically align lightning palette to chosen skin (0=Dynamic, 1=Yellow, 2=Red Reverse, 3=Blue Zoom)
-        if (menu_skin == 0) g_trail_mode.store(0);
-        else if (menu_skin == 1) g_trail_mode.store(2);
-        else if (menu_skin == 2) g_trail_mode.store(1);
-        else if (menu_skin == 3) g_trail_mode.store(3);
-        std::fprintf(stderr, "[animax] Menu MODS -> Skin #%d selecionada (raios=%s)\n",
-                     menu_skin, kTrailNames[g_trail_mode.load()]);
+        if (changed) {
+            if (menu_skin == 0) g_trail_mode.store(0);
+            else if (menu_skin == 1) g_trail_mode.store(2);
+            else if (menu_skin == 2) g_trail_mode.store(1);
+            else if (menu_skin == 3) g_trail_mode.store(3);
+            std::fprintf(stderr, "[animax] Menu MODS -> Skin 3D #%d aplicada (raios=%s)\n",
+                         menu_skin, kTrailNames[g_trail_mode.load()]);
+        }
     }
 
-    // 2) Apply IMORTAL, MUNIÇÃO INFINITA, RENASCER APÓS MORTE, and Time Dilation (F9/F10)
-    update_time_dilation(player_obj, false);
+    // 2) Apply IMORTAL, MUNIÇÃO INFINITA, and RENASCER APÓS MORTE
     if (player_obj) {
         const int16_t hp = rt::ld<int16_t>(player_obj + 0x600ULL);
         const uint8_t state = rt::ld<uint8_t>(player_obj + 0x7e4ULL);
         if (hp > g_max_hp && hp < 10000) g_max_hp = hp;
 
-        // IMORTAL (God Mode)
         if (menu_immortal != 0) {
             if (hp < g_max_hp) rt::st<int16_t>(player_obj + 0x600ULL, g_max_hp);
             if (state == 7) rt::st<uint8_t>(player_obj + 0x7e4ULL, 0u);
         }
 
-        // MUNIÇÃO INFINITA (all 10 weapon ammo slots from fnAmmo @ 0x25fb88)
         if (menu_inf_ammo != 0) {
             static constexpr uint64_t kAmmoOffs[10] = {
                 0x608, 0x60a, 0x60c, 0x60e, 0x610, 0x614, 0x616, 0x618, 0x61a, 0x61c
@@ -743,7 +890,6 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
             }
         }
 
-        // RENASCER APÓS MORTE (same logic as respawn_watch in libANIMAXMODS.so!)
         if (menu_respawn != 0) {
             const bool alive = (hp > 0 && state != 7);
             if (alive) {
@@ -800,12 +946,10 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
     const float vz = rt::ld<float>(player_obj + 0x218ULL);
 
     const float hspd_raw = std::sqrt(vx * vx + vz * vz);
-    float disp_dx = 0.0f, disp_dz = 0.0f;
     float disp_spd = hspd_raw * 60.0f;
     if (g_have_pos && dt > 0.002f) {
-        disp_dx = px - g_lx;
-        disp_dz = pz - g_lz;
-        float measured = std::sqrt(disp_dx * disp_dx + disp_dz * disp_dz) / dt;
+        float dx = px - g_lx, dz = pz - g_lz;
+        float measured = std::sqrt(dx * dx + dz * dz) / dt;
         if (measured < 400.0f) disp_spd = std::max(disp_spd, measured);
     }
     g_lx = px; g_ly = py; g_lz = pz; g_have_pos = true;
@@ -815,8 +959,6 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
     const float ratio = moving_input ? std::clamp((g_smooth_spd - 2.0f) / 22.0f, 0.0f, 1.0f) : 0.0f;
     const double now_s = static_cast<double>(SDL_GetTicks()) * 0.001;
 
-    // Keep cave 0x5705a0 disabled (max_speed = 0.0f) so cars, traffic, cops and NPCs stay 100% normal 1x!
-    // Caves 0x570d7c (player-only anim), 0x5704a8 (FOV) and 0x5703d8 (3D sparks) remain native.
     g_ctx.player_obj = player_obj;
     g_ctx.anim_speed = (moving_input && hspd_raw > 0.005f) ? kAnimMult[tier] : 1;
     g_ctx.speed_mult = 0.0f;
@@ -825,21 +967,16 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
     g_ctx.jump_y     = 0.0f;
     g_ctx.jump_mode  = 0;
     g_ctx.use_dir    = 0;
-    g_ctx.fov_boost  = (14.0f + target_mult * 0.5f) * ratio; // up to +26 deg FOV at 24x!
+    g_ctx.fov_boost  = (14.0f + target_mult * 0.5f) * ratio;
 
-    // Super Jump (player-only, triggered once on takeoff)
     if (g_super_jump.load() && vy > 0.08f && (now_s - g_last_jump_s) > 0.45) {
         rt::st<float>(player_obj + 0x214ULL, std::max(vy * 2.4f, 0.50f));
         g_last_jump_s = now_s;
     }
 
-    // Publish header (max_speed=0 keeps 0x5705a0 off)
     rt::st<uint64_t>(hdr + 0x20ULL, reinterpret_cast<uint64_t>(&g_ctx));
     rt::st<uint32_t>(hdr + 0x14ULL, 0x4dU); // 'M'
 
-    // Player-only Flash Speed substeps up to REAL 24x!
-    // Compensates per-step damping inside 0x372670 (*1.35) so 24x feels truly blistering fast
-    // while keeping full wall/building collision and 100% instant braking when releasing input!
     if (c && player_idx >= 0 && moving_input && hspd_raw > 0.004f) {
         const int extra_steps = std::max(1, kSubsteps[tier] - 1);
         const float cur_vy = rt::ld<float>(player_obj + 0x214ULL);
@@ -859,12 +996,10 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
         rt::st<float>(player_obj + 0x218ULL, vz);
     }
 
-    // Re-read post-substep player position for accurate 3D lightning placement
     const float fpx = rt::ld<float>(player_obj + 0x1ccULL);
     const float fpy = rt::ld<float>(player_obj + 0x1d0ULL);
     const float fpz = rt::ld<float>(player_obj + 0x1d4ULL);
 
-    // Native 3D lightning/spark trail via cave 0x5703d8 -> 0x35c70c
     const int tmode = g_trail_mode.load();
     if (tmode < 5 && moving_input && hspd_raw > 0.008f) {
         const uint32_t col = lightning_color_for(tmode, target_mult);
@@ -886,7 +1021,7 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
             pt.size = 0.16f + rng_f() * 0.26f;
             pt.color = col;
             pt.life = 0.18f + rng_f() * 0.24f;
-            pt.kind = 0x83; // native Payback 3 additive spark/glow particle
+            pt.kind = 0x83;
         }
         g_ctx.particle_buf = reinterpret_cast<uint64_t>(&g_pbuf);
     } else {
@@ -894,7 +1029,6 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
         g_ctx.particle_buf = 0;
     }
 
-    // Real Speed-Force OGG audio triggers
     g_target_run_gain.store(ratio * 0.55f);
     bool fast = (ratio > 0.72f);
     if (fast && !g_was_fast && (now_s - g_last_boom_s) > 2.2) {
@@ -909,10 +1043,7 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
 }
 
 void post_frame_freeze(uint64_t player_obj) {
-    if (!g_detected.load() || !rt::g_base) return;
-    if (g_time_mode.load() == 2) {
-        update_time_dilation(player_obj, true);
-    }
+    (void)player_obj; // Time Stop / Slow-Mo now runs directly inside native hooks 0x570720 & 0x570d7c!
 }
 
 void mix_s16le(int16_t* dst, size_t total_samples) {

@@ -678,6 +678,9 @@ def extraer(ui, ruta_apk, forzar, tmp_apks, recursos, importacion):
     with open(os.path.join(tmp, "libpayback3.so"), "wb") as f:
         f.write(so)
     avance(len(so))
+    if "lib/arm64-v8a/libANIMAXMODS.so" in zbase.namelist():
+        with zbase.open("lib/arm64-v8a/libANIMAXMODS.so") as a, open(os.path.join(tmp, "libANIMAXMODS.so"), "wb") as b:
+            copiar(a, b, ui.control, lambda _: None)
     base = os.path.join(tmp, "base.apk")
     with open(base_en_disco, "rb") as a, open(base, "wb") as b:
         copiar(a, b, ui.control, avance)

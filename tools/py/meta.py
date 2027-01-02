@@ -137,6 +137,7 @@ def generar(meta, so, gen):
     dyn = nombres_dynsym(so)
     funciones = list(sec["funciones"])
 
+    enganches = list(sec["enganches"])
     # Si el APK modificado usa code-caves sobre funciones GameActivity_* (p. ej. AnimaX Mod 3.0.6),
     # ajusta los límites de función para que el recompilador traduzca los code-caves completos sin
     # cortarlos en límites obsoletos ni decodificar las tablas de datos incrustadas.
@@ -173,13 +174,20 @@ def generar(meta, so, gen):
         for a_i, e_i in mod_funcs:
             funciones.append([f"{a_i:x}", f"{e_i:x}"])
         funciones.sort(key=lambda x: (int(x[0], 16), int(x[1], 16)))
-        print(f"AVISO: code-caves del mod mapeados ({len(mod_funcs)} entradas ajustadas)", file=sys.stderr)
+        # Hooks nativos para Dilatación del Tiempo (dil_loop / dil_anim) y Skins 3D del mod (sk_calc)
+        enganches.extend([
+            ["570720", "animax_phys", "ret"],
+            ["570d7c", "animax_anim", "ret"],
+            ["14b794", "animax_skin_play", "-"],
+            ["130df4", "animax_skin_cust", "-"],
+        ])
+        print(f"AVISO: code-caves del mod mapeados ({len(mod_funcs)} entradas + 4 hooks nativos)", file=sys.stderr)
 
     os.makedirs(gen, exist_ok=True)
     ficheros = {
         "entries.tsv": "".join(f"{a}\t{e}\t{nombre_funcion(dyn, int(a, 16))}\n" for a, e in funciones),
         "switches.tsv": "".join(f"{b}\t{t}\n" for b, t in sec["saltos"]),
-        "hooks.tsv": CABECERA_HOOKS + "".join(f"{a}\t{n}\t{t}\t{palabra(d, secs, int(a, 16)):08x}\n" for a, n, t in sec["enganches"]),
+        "hooks.tsv": CABECERA_HOOKS + "".join(f"{a}\t{n}\t{t}\t{palabra(d, secs, int(a, 16)):08x}\n" for a, n, t in enganches),
         "target_hot.txt": CABECERA_HOT + "".join(f"{a}\t{n}\n" for a, n in sec["calientes"]),
     }
     for n, t in ficheros.items():
