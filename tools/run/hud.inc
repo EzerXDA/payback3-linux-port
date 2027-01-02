@@ -456,6 +456,8 @@ void draw_help(rt::Ctx* c) {
             lines.emplace_back(pt ? "Velocidade Flash (3x-24x)" : tr("Flash Speed (3x-24x)", "Velocidad Flash (3x-24x)"), "F6");
             lines.emplace_back(pt ? "Super Pulo (MODS)" : tr("Super Jump (MODS)", "Súper Salto (MODS)"), "F7");
             lines.emplace_back(pt ? "Cor dos Raios 3D" : tr("3D Lightning Color", "Color de Rayos 3D"), "F8");
+            lines.emplace_back(pt ? "Camera Lenta / Parar Tempo" : tr("Slow-Mo / Time Stop", "Cámara Lenta / Parar Tiempo"), "F9");
+            lines.emplace_back(pt ? "Parar Tempo (Flash Time)" : tr("Instant Time Stop", "Parar Tiempo (Flash)"), "F10");
         }
     }
     draw_help_lines(c, lines, std::min(1.0f, (float)(until - now) / 500));

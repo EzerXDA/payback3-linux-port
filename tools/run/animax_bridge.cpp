@@ -38,6 +38,8 @@ constexpr uint64_t kModSkinOff      = 0x537ec88ULL;
 constexpr uint64_t kModMoveModeOff  = 0x537ec8cULL;
 constexpr uint64_t kCustomizePedOff = 0x42885d8ULL;
 constexpr uint64_t kOrigPhysicsOff  = 0x570720ULL;
+constexpr uint64_t kObjectsArrOff   = 0x2fafb38ULL;
+constexpr uint64_t kObjectsAliveOff = 0x5de754ULL;
 
 // Exact 40-byte particle record read by cave 0x5703d8 -> bl 0x35c70c
 struct alignas(8) AnimaxParticle {
@@ -92,6 +94,100 @@ std::atomic<bool> g_flash_on{false};
 std::atomic<int>  g_speed_tier{5};   // 0=3x, 1=6x, 2=10x, 3=14x, 4=18x, 5=24x (default: 24x from APK!)
 std::atomic<bool> g_super_jump{false};
 std::atomic<int>  g_trail_mode{0};   // 0=Dinamico(APK), 1=Vermelho(Reverso), 2=Amarelo(Flash), 3=Azul(Zoom), 4=Roxo(24x), 5=Off
+std::atomic<int>  g_time_mode{0};    // 0=Normal, 1=Camera Lenta (25%), 2=Tempo Parado (Flash Time!)
+
+constexpr const char* kTimeNames[3] = {"Normal (100%)", "Camera Lenta (25%)", "Tempo Parado (Flash Time!)"};
+
+struct FrozenObj {
+    uint64_t ptr = 0;
+    float x = 0, y = 0, z = 0;
+    float vx = 0, vy = 0, vz = 0;
+};
+constexpr int kMaxFrozen = 1024;
+FrozenObj g_frozen[kMaxFrozen];
+int g_last_time_mode = 0;
+uint32_t g_dil_frame = 0;
+
+static void clear_frozen_restore() {
+    for (int i = 0; i < kMaxFrozen; ++i) {
+        uint64_t p = g_frozen[i].ptr;
+        if (p) {
+            // Restore saved velocity so cars/peds/projectiles resume motion smoothly!
+            rt::st<float>(p + 0x210ULL, g_frozen[i].vx);
+            rt::st<float>(p + 0x214ULL, g_frozen[i].vy);
+            rt::st<float>(p + 0x218ULL, g_frozen[i].vz);
+            g_frozen[i].ptr = 0;
+        }
+    }
+}
+
+static void update_time_dilation(uint64_t player_obj) {
+    const int mode = g_time_mode.load();
+    if (mode == 0) {
+        if (g_last_time_mode != 0) {
+            clear_frozen_restore();
+            g_last_time_mode = 0;
+        }
+        return;
+    }
+
+    const uint64_t player_veh = player_obj ? rt::ld<uint64_t>(player_obj + 0x648ULL) : 0ULL;
+    const uint64_t arr = rt::g_base + kObjectsArrOff;
+    int alive = rt::ld<int32_t>(rt::g_base + kObjectsAliveOff);
+    if (alive <= 0 || alive > kMaxFrozen) alive = 512;
+
+    ++g_dil_frame;
+    // Slow-Mo (mode 1): allow world objects to advance 1 out of every 4 frames (~25% speed),
+    // freeze them on the other 3 frames!
+    // Time Stop (mode 2): keep all non-player objects frozen every frame!
+    const bool release_step = (mode == 1 && (g_dil_frame % 4u) == 0u);
+    const bool mode_changed = (mode != g_last_time_mode);
+    g_last_time_mode = mode;
+
+    for (int i = 0; i < alive; ++i) {
+        uint64_t obj = rt::ld<uint64_t>(arr + static_cast<uint64_t>(i) * 8ULL);
+        if (!obj || obj == player_obj || (player_veh && obj == player_veh)) {
+            g_frozen[i].ptr = 0;
+            continue;
+        }
+        // Skip passengers/objects attached to player
+        if (rt::ld<uint64_t>(obj + 0x648ULL) == player_obj) {
+            g_frozen[i].ptr = 0;
+            continue;
+        }
+
+        auto& fr = g_frozen[i];
+        if (mode_changed || fr.ptr != obj) {
+            // Capture snapshot when freezing or when new object spawns
+            fr.ptr = obj;
+            fr.x  = rt::ld<float>(obj + 0x1ccULL);
+            fr.y  = rt::ld<float>(obj + 0x1d0ULL);
+            fr.z  = rt::ld<float>(obj + 0x1d4ULL);
+            fr.vx = rt::ld<float>(obj + 0x210ULL);
+            fr.vy = rt::ld<float>(obj + 0x214ULL);
+            fr.vz = rt::ld<float>(obj + 0x218ULL);
+        }
+
+        if (release_step) {
+            // Let this object take 1 real physics step at its saved velocity, then recapture next frame
+            rt::st<float>(obj + 0x210ULL, fr.vx);
+            rt::st<float>(obj + 0x214ULL, fr.vy);
+            rt::st<float>(obj + 0x218ULL, fr.vz);
+            fr.ptr = 0;
+        } else {
+            // Hold frozen in place!
+            rt::st<float>(obj + 0x1ccULL, fr.x);
+            rt::st<float>(obj + 0x1d0ULL, fr.y);
+            rt::st<float>(obj + 0x1d4ULL, fr.z);
+            rt::st<float>(obj + 0xa8ULL,  fr.x);
+            rt::st<float>(obj + 0xacULL,  fr.y);
+            rt::st<float>(obj + 0xb0ULL,  fr.z);
+            rt::st<float>(obj + 0x210ULL, 0.0f);
+            rt::st<float>(obj + 0x214ULL, 0.0f);
+            rt::st<float>(obj + 0x218ULL, 0.0f);
+        }
+    }
+}
 
 constexpr int   kNumTiers = 6;
 constexpr float kSpeedTiers[kNumTiers] = {3.0f, 6.0f, 10.0f, 14.0f, 18.0f, 24.0f};
@@ -478,7 +574,7 @@ void init(const std::string& assets_dir) {
     std::fprintf(stderr,
         "[animax] Mod AnimaX 3.0.6 detectado! (%d/7 áudios OGG carregados)\n"
         "[animax] Aba Pausa > MODS 100%% integrada! (Super Velocidade 24x, Imortal, Munição Infinita, Renascer, Skins, Movimentos)\n"
-        "[animax] Atalhos: F5 / L3 = Flash ON/OFF | F6 = Velocidade (3x..24x) | F7 = Super Pulo | F8 = Cor dos Raios\n",
+        "[animax] Atalhos: F5 / L3 = Flash ON/OFF | F6 = Velocidade (3x..24x) | F7 = Super Pulo | F8 = Cor dos Raios | F9 = Camera Lenta/Parar Tempo | F10 = Parar Tempo\n",
         ok);
 }
 
@@ -510,6 +606,20 @@ bool on_key_down(SDL_Scancode sc) {
         int next = (g_trail_mode.load() + 1) % 6;
         g_trail_mode.store(next);
         std::fprintf(stderr, "[animax] Raios 3D: %s\n", kTrailNames[next]);
+        return true;
+    }
+    if (sc == SDL_SCANCODE_F9) {
+        int next = (g_time_mode.load() + 1) % 3;
+        g_time_mode.store(next);
+        play_clip(next == 0 ? g_zap[2] : (next == 2 ? g_estrondo : g_launch), 0.65f);
+        std::fprintf(stderr, "[animax] Dilatacao do Tempo: %s\n", kTimeNames[next]);
+        return true;
+    }
+    if (sc == SDL_SCANCODE_F10) {
+        int next = (g_time_mode.load() == 2) ? 0 : 2;
+        g_time_mode.store(next);
+        play_clip(next == 2 ? g_estrondo : g_zap[2], 0.70f);
+        std::fprintf(stderr, "[animax] Tempo Parado (Flash Time): %s\n", next == 2 ? "PAUSADO!" : "NORMAL");
         return true;
     }
     return false;
@@ -558,7 +668,8 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
                      menu_skin, kTrailNames[g_trail_mode.load()]);
     }
 
-    // 2) Apply IMORTAL, MUNIÇÃO INFINITA, and RENASCER APÓS MORTE whenever player_obj is valid
+    // 2) Apply IMORTAL, MUNIÇÃO INFINITA, RENASCER APÓS MORTE, and Time Dilation (F9/F10)
+    update_time_dilation(player_obj);
     if (player_obj) {
         const int16_t hp = rt::ld<int16_t>(player_obj + 0x600ULL);
         const uint8_t state = rt::ld<uint8_t>(player_obj + 0x7e4ULL);

@@ -24,6 +24,8 @@ bool detected();
 //   F6                : Cycle Flash Speed (3x / 6x / 10x / 14x / 18x / 24x)
 //   F7                : Toggle Super Jump (synced with MODS -> MODO DE MOVIMENTOS)
 //   F8                : Cycle 3D Lightning Color (Dynamic / Red Reverse Flash / Yellow Flash / Blue Zoom / Purple 24x / Off)
+//   F9                : Cycle Time Dilation (Normal -> Slow-Mo 25% -> Time Stop / Flash Time)
+//   F10               : Instant Toggle Time Stop (Freeze/Unfreeze World)
 bool on_key_down(SDL_Scancode sc);
 bool on_pad_down(SDL_GamepadButton btn, bool on_foot);
 
