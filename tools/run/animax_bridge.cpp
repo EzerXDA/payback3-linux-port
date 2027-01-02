@@ -237,8 +237,24 @@ static void apply_3d_skin_mesh(rt::Ctx* c, uint64_t mesh_out, int32_t skin_id) {
     std::memcpy(reinterpret_cast<void*>(t_buf), sm.tris.data(), t_bytes);
     std::memcpy(reinterpret_cast<void*>(st_buf), sm.tris.data(), t_bytes);
 
-    // Build 20-byte shadow vertices exactly as in sk_calc @ 0x4c5100..0x4c5154
-    const uint8_t* src = sm.verts.data();
+    // Remap AnimaX custom finger bones (27..29 = left fingers -> bone 15 left hand [45];
+    // 30..32 = right fingers -> bone 23 right hand [69]) because Payback 3's default skeleton
+    // only computes bones 0..26, leaving slots 27..32 uninitialized (which stretched the hands sideways!).
+    auto remap_bone = [](uint8_t b) -> uint8_t {
+        if (b == 81u || b == 84u || b == 87u) return 45u; // Left fingers -> Left wrist/hand
+        if (b == 90u || b == 93u || b == 96u) return 69u; // Right fingers -> Right wrist/hand
+        return b;
+    };
+    uint8_t* v_dst = reinterpret_cast<uint8_t*>(v_buf);
+    for (uint32_t i = 0; i < sm.nverts; ++i) {
+        uint8_t* v = v_dst + static_cast<size_t>(i) * 36u;
+        v[0x14] = remap_bone(v[0x14]);
+        v[0x15] = remap_bone(v[0x15]);
+        v[0x16] = remap_bone(v[0x16]);
+    }
+
+    // Build 20-byte shadow vertices exactly as in sk_calc @ 0x4c5100..0x4c5154 (using remapped bones!)
+    const uint8_t* src = v_dst;
     uint8_t* dst = reinterpret_cast<uint8_t*>(sv_buf);
     for (uint32_t i = 0; i < sm.nverts; ++i) {
         const uint8_t* v = src + static_cast<size_t>(i) * 36u;
