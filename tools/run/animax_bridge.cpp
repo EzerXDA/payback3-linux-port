@@ -44,6 +44,11 @@ constexpr uint64_t kObjectsArrOff   = 0x2fafb38ULL;
 constexpr uint64_t kObjectsAliveOff = 0x5de754ULL;
 constexpr uint64_t kGuestMallocOff  = 0x5b65f0ULL;
 constexpr uint64_t kGuestFreeOff    = 0x5b6600ULL;
+constexpr uint64_t kAddStatOff      = 0x386f38ULL; // AddStat(stat_id, delta): 0xa5=coins earned, 0xb0=coins spent
+constexpr uint64_t kSaveLoadedOff   = 0x427f448ULL; // u8: save/profile stats initialized
+constexpr uint64_t kStatCountOff    = 0x427c518ULL; // s32: number of profile stat records
+constexpr uint64_t kStatRecordsOff  = 0x4276918ULL; // StatRecord[N], stride 0x2e0, stat[k] at +0x0c + k*4
+constexpr int64_t  kInfiniteCoins   = 9999999LL;
 
 // Exact 40-byte particle record read by cave 0x5703d8 -> bl 0x35c70c
 struct alignas(8) AnimaxParticle {
@@ -891,6 +896,37 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
     if (!g_detected.load() || !rt::g_base) return;
     g_cur_player.store(player_obj, std::memory_order_relaxed);
     const uint64_t hdr = rt::g_base + kSharedHdrOff;
+
+    // 0) Infinite Gold Coins (9,999,999) matching the modded APK:
+    //    Checks every ~30 frames once the save profile is loaded and tops up via AddStat(0xa5, delta).
+    static int s_coin_tick = 0;
+    static bool s_coin_logged = false;
+    if (c && (++s_coin_tick >= 30) && rt::ld<uint8_t>(rt::g_base + kSaveLoadedOff) != 0) {
+        s_coin_tick = 0;
+        int32_t cnt = rt::ld<int32_t>(rt::g_base + kStatCountOff);
+        if (cnt < 0) cnt = 0;
+        if (cnt > 32) cnt = 32;
+        int64_t earned = 0, spent = 0;
+        for (int32_t i = 0; i < cnt; ++i) {
+            const uint64_t rec = rt::g_base + kStatRecordsOff + static_cast<uint64_t>(i) * 0x2e0ULL;
+            earned += rt::ld<int32_t>(rec + 0x0cULL + 0xa5ULL * 4ULL);
+            spent  += rt::ld<int32_t>(rec + 0x0cULL + 0xb0ULL * 4ULL);
+        }
+        const int64_t balance = earned - spent;
+        if (balance < kInfiniteCoins) {
+            const int64_t delta = std::min<int64_t>(kInfiniteCoins - balance, kInfiniteCoins);
+            if (delta > 0) {
+                rt::Ctx saved = *c;
+                rt::call(c, rt::g_base + kAddStatOff, 0xa5ULL, static_cast<uint64_t>(delta));
+                *c = saved;
+                if (!s_coin_logged) {
+                    s_coin_logged = true;
+                    std::fprintf(stderr, "[animax] Moedas infinitas ativadas (%lld moedas)!\n",
+                                 static_cast<long long>(kInfiniteCoins));
+                }
+            }
+        }
+    }
 
     // 1) Sync all 6 options from the in-game Pause -> MODS menu
     const int32_t menu_speed    = rt::ld<int32_t>(rt::g_base + kModSpeedOff);
