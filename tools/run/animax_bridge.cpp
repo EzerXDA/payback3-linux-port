@@ -48,6 +48,9 @@ constexpr uint64_t kAddStatOff      = 0x386f38ULL; // AddStat(stat_id, delta): 0
 constexpr uint64_t kSaveLoadedOff   = 0x427f448ULL; // u8: save/profile stats initialized
 constexpr uint64_t kStatCountOff    = 0x427c518ULL; // s32: number of profile stat records
 constexpr uint64_t kStatRecordsOff  = 0x4276918ULL; // StatRecord[N], stride 0x2e0, stat[k] at +0x0c + k*4
+constexpr uint64_t kGetDriverPedOff = 0x351680ULL; // rp_pessoa_minha(veh, 0xbc) -> driver ped inside vehicle
+constexpr uint64_t kPedPoseAnimOff  = 0x125254ULL; // Ped skeletal animation update (entry -> 0x570d7c)
+constexpr uint64_t kWaterHeightOff  = 0x38fc08ULL; // Returns water surface Y at float[3] pos, or NaN if no water
 constexpr int64_t  kInfiniteCoins   = 9999999LL;
 
 // Exact 40-byte particle record read by cave 0x5703d8 -> bl 0x35c70c
@@ -125,6 +128,11 @@ struct SkinMesh {
 };
 SkinMesh g_skins[4]; // index 1=Flash, 2=Reverse Flash, 3=Zoom
 bool g_skins_loaded = false;
+std::vector<uint8_t> g_gp_bin; // Custom AnimaX walk/run keyframes (0x2f10d0, 2 * 0x37abc = 0x6f578 bytes)
+bool g_gp_bin_loaded = false;
+std::atomic<uint64_t> g_cur_player_ped{0}; // Actual player PED pointer even when driving a vehicle!
+uint8_t g_player_app[0x56]{};
+std::atomic<bool> g_has_player_app{false};
 
 static bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -194,6 +202,12 @@ static bool load_skins_from_mod_so(const std::string& assets_dir) {
         }
     }
     g_skins_loaded = (ok == 3);
+    // Load real AnimaX custom walk/run animation table gp_bin (0x2f10d0, size 0x6f578 = Male + Female)
+    if (copy_vaddr(0x2f10d0ULL, 0x6f578u, g_gp_bin)) {
+        g_gp_bin_loaded = true;
+        std::fprintf(stderr, "[animax] Animacoes customizadas gp_bin carregadas (%.1f KiB)!\n",
+                     static_cast<double>(g_gp_bin.size()) / 1024.0);
+    }
     return g_skins_loaded;
 }
 
@@ -328,6 +342,8 @@ float g_anim_acc[2048]{};
 static bool is_player_or_mount(uint64_t obj, uint64_t player) {
     if (!obj || !player) return false;
     if (obj == player) return true;
+    const uint64_t pped = g_cur_player_ped.load(std::memory_order_relaxed);
+    if (pped && obj == pped) return true;
     uint64_t pveh = rt::ld<uint64_t>(player + 0x648ULL);
     if (pveh && obj == pveh) return true;
     // IMPORTANT: Do NOT exempt projectiles/bullets whose owner (+0x648) is player!
@@ -360,13 +376,75 @@ bool hook_cb_phys(rt::Ctx* c) {
     return false;
 }
 
-// Hook at 0x570d7c (destino = "ret"): exact native ped animation gate (dil_anim)!
-// Freezes all NPC bones/limbs/head/death-fall 100% solid in Time Stop, and 25% Slow-Mo!
+// Hook at 0x570d7c (destino = "ret"):
+// 1) Runs exact AnimaX custom movement animations (pose_mv @ 0x4bbbf0 using gp_bin) when Modo de Movimentos == 1!
+// 2) Runs exact native ped animation gate (dil_anim) for Time Stop / Slow-Mo!
 bool hook_cb_anim(rt::Ctx* c) {
-    const int mode = g_time_mode.load(std::memory_order_relaxed);
-    if (mode == 0) return false;
+    static thread_local bool s_in_pose_mv = false;
+    if (s_in_pose_mv) return false;
+
     const uint64_t ped = c->x[0];
     const uint64_t player = g_cur_player.load(std::memory_order_relaxed);
+    const uint64_t pped   = g_cur_player_ped.load(std::memory_order_relaxed);
+
+    // 1) Exact C++ port of libANIMAXMODS.so pose_mv (0x4bbbf0..0x4bbcc4) + hooked_pose clamp (0x4ba498..0x4ba528)
+    if (ped && (ped == pped || ped == player) && g_gp_bin_loaded && rt::g_base &&
+        rt::ld<int32_t>(rt::g_base + kModMoveModeOff) == 1) {
+        const uint64_t got_base   = rt::g_base + 0x5cd9b0ULL;
+        const uint64_t p_male_ptr = rt::ld<uint64_t>(got_base + 0x00ULL);
+        const uint64_t anim_tbl   = rt::ld<uint64_t>(got_base + 0x48ULL);
+        const uint64_t spd_tbl    = rt::ld<uint64_t>(got_base + 0x50ULL);
+        if (p_male_ptr && anim_tbl && spd_tbl) {
+            const uint64_t male_type = rt::ld<uint64_t>(p_male_ptr);
+            const uint64_t obj_type  = rt::ld<uint64_t>(ped + 0x18ULL);
+            const bool is_female     = (obj_type != male_type);
+            const uint64_t entry     = anim_tbl + (is_female ? 0x588ULL : 0ULL);
+            const uint64_t spd_p     = spd_tbl  + (is_female ? 16ULL : 0ULL);
+            const uint64_t orig_walk = rt::ld<uint64_t>(entry + 0x70ULL);
+            const uint64_t orig_run  = rt::ld<uint64_t>(entry + 0xa0ULL);
+            if (orig_walk && orig_run &&
+                rt::ld<uint32_t>(entry + 0x64ULL) == 0x20u &&
+                rt::ld<uint32_t>(entry + 0x94ULL) == 0x20u) {
+                const uint8_t* gp = g_gp_bin.data() + (is_female ? 0x37abcULL : 0ULL);
+                const float orig_s0 = rt::ld<float>(spd_p + 0x0ULL);
+                const float orig_s8 = rt::ld<float>(spd_p + 0x8ULL);
+                float gp_s0 = 0.0f, gp_s8 = 0.0f;
+                std::memcpy(&gp_s0, gp + 0xe700ULL, 4);
+                std::memcpy(&gp_s8, gp + 0xe704ULL, 4);
+
+                const uint32_t orig_st  = rt::ld<uint32_t>(ped + 0x604ULL);
+                const int32_t  orig_598 = rt::ld<int32_t>(ped + 0x598ULL);
+
+                rt::st<uint64_t>(entry + 0x70ULL, reinterpret_cast<uint64_t>(gp));
+                rt::st<uint64_t>(entry + 0xa0ULL, reinterpret_cast<uint64_t>(gp + 0x7380ULL));
+                rt::st<float>(spd_p + 0x0ULL, gp_s0);
+                rt::st<float>(spd_p + 0x8ULL, gp_s8);
+
+                s_in_pose_mv = true;
+                rt::Ctx saved = *c;
+                rt::call(c, rt::g_base + kPedPoseAnimOff, c->x[0], c->x[1], c->x[2]);
+                *c = saved;
+                s_in_pose_mv = false;
+
+                rt::st<uint64_t>(entry + 0x70ULL, orig_walk);
+                rt::st<uint64_t>(entry + 0xa0ULL, orig_run);
+                rt::st<float>(spd_p + 0x0ULL, orig_s0);
+                rt::st<float>(spd_p + 0x8ULL, orig_s8);
+
+                // Exact hooked_pose @ 0x4ba498..0x4ba528 transition clamp
+                if (orig_st == 0x14u && orig_598 <= 1) {
+                    const int32_t cur_598 = rt::ld<int32_t>(ped + 0x598ULL);
+                    if (cur_598 == 2 || cur_598 == 3)
+                        rt::st<int32_t>(ped + 0x598ULL, 1);
+                }
+                return true; // Done — already ran 0x125254 with AnimaX gp_bin!
+            }
+        }
+    }
+
+    // 2) Time Stop / Slow-Mo gate (dil_anim)
+    const int mode = g_time_mode.load(std::memory_order_relaxed);
+    if (mode == 0) return false;
     if (!ped || is_player_or_mount(ped, player)) return false;
 
     if (mode == 2) return true; // TIME STOP: skip ped skeletal animation 100%!
@@ -412,8 +490,14 @@ bool hook_cb_skin_play(rt::Ctx* c) {
     const uint32_t lod = static_cast<uint32_t>(c->x[20]);
     if (lod > 8u) return false;
     const uint64_t player = g_cur_player.load(std::memory_order_relaxed);
+    const uint64_t pped   = g_cur_player_ped.load(std::memory_order_relaxed);
     const uint64_t cust   = rt::ld<uint64_t>(rt::g_base + kCustomizePedOff);
-    if (ped != player && ped != cust) return false;
+    bool is_ours = (ped == player || ped == pped || ped == cust);
+    if (!is_ours && g_has_player_app.load(std::memory_order_relaxed) && ped >= 0x10000ULL && (ped & 7ULL) == 0) {
+        if (std::memcmp(reinterpret_cast<const void*>(ped + 0xa86ULL), g_player_app, 0x56) == 0)
+            is_ours = true;
+    }
+    if (!is_ours) return false;
     apply_3d_skin_mesh(c, c->sp + 0x38ULL, skin);
     return false;
 }
@@ -428,13 +512,14 @@ bool hook_cb_skin_cust(rt::Ctx* c) {
     const uint32_t lod = static_cast<uint32_t>(c->x[27]);
     if (lod > 8u) return false;
 
-    // Match the 0x56-byte appearance struct at sp+0x5f0 ONLY against player_obj or customize_ped
-    // so cops and street NPCs keep their own clothes!
+    // Match the 0x56-byte appearance struct at sp+0x5f0 ONLY against player ped (on foot OR inside car!) or customize_ped
     const uint64_t app_copy = c->sp + 0x5f0ULL;
-    const uint64_t player = g_cur_player.load(std::memory_order_relaxed);
-    const uint64_t cust   = rt::ld<uint64_t>(rt::g_base + kCustomizePedOff);
+    const uint64_t pped = g_cur_player_ped.load(std::memory_order_relaxed);
+    const uint64_t cust = rt::ld<uint64_t>(rt::g_base + kCustomizePedOff);
     bool is_ours = false;
-    if (player && std::memcmp(reinterpret_cast<const void*>(app_copy), reinterpret_cast<const void*>(player + 0xa86ULL), 0x56) == 0)
+    if (pped && std::memcmp(reinterpret_cast<const void*>(app_copy), reinterpret_cast<const void*>(pped + 0xa86ULL), 0x56) == 0)
+        is_ours = true;
+    else if (g_has_player_app.load(std::memory_order_relaxed) && std::memcmp(reinterpret_cast<const void*>(app_copy), g_player_app, 0x56) == 0)
         is_ours = true;
     else if (cust && std::memcmp(reinterpret_cast<const void*>(app_copy), reinterpret_cast<const void*>(cust + 0xa86ULL), 0x56) == 0)
         is_ours = true;
@@ -895,6 +980,29 @@ bool on_pad_down(SDL_GamepadButton btn, bool on_foot) {
 void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool moving_input, float dt) {
     if (!g_detected.load() || !rt::g_base) return;
     g_cur_player.store(player_obj, std::memory_order_relaxed);
+
+    // Resolve actual player PED even when inside a vehicle (exact rp_pessoa_minha @ 0x4889e4)!
+    uint64_t player_ped = 0;
+    if (player_obj) {
+        const uint64_t ty = rt::ld<uint64_t>(player_obj + 0x18ULL);
+        const uint8_t kind = (ty >= 0x10000ULL && (ty & 7ULL) == 0) ? rt::ld<uint8_t>(ty + 0x41ULL) : 0xffu;
+        if (kind == 1u) {
+            player_ped = player_obj;
+            std::memcpy(g_player_app, reinterpret_cast<const void*>(player_ped + 0xa86ULL), 0x56);
+            g_has_player_app.store(true, std::memory_order_relaxed);
+        } else if (kind == 0u && c) {
+            rt::Ctx saved = *c;
+            rt::call(c, rt::g_base + kGetDriverPedOff, player_obj, 0xbcULL);
+            const uint64_t drv = c->x[0];
+            *c = saved;
+            if (drv >= 0x10000ULL && (drv & 7ULL) == 0) {
+                player_ped = drv;
+                std::memcpy(g_player_app, reinterpret_cast<const void*>(player_ped + 0xa86ULL), 0x56);
+                g_has_player_app.store(true, std::memory_order_relaxed);
+            }
+        }
+    }
+    if (player_ped) g_cur_player_ped.store(player_ped, std::memory_order_relaxed);
     const uint64_t hdr = rt::g_base + kSharedHdrOff;
 
     // 0) Infinite Gold Coins (9,999,999) matching the modded APK:
@@ -945,12 +1053,12 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
         g_super_jump.store(menu_move != 0);
         std::fprintf(stderr, "[animax] Menu MODS -> Modo de Movimentos: %s\n", menu_move ? "AnimaX (Super Pulo ON)" : "Normal");
     }
-    // Trigger 3D skin rebuild whenever skin changes OR a new player_obj spawns while a Flash skin is active!
-    if (menu_skin != g_last_menu_skin || (menu_skin > 0 && player_obj != 0 && player_obj != g_last_skin_ped)) {
+    // Trigger 3D skin rebuild whenever skin changes OR player_ped spawns / enters / exits a car while a Flash skin is active!
+    if (menu_skin != g_last_menu_skin || (menu_skin > 0 && player_ped != 0 && player_ped != g_last_skin_ped)) {
         const bool changed = (menu_skin != g_last_menu_skin);
         g_last_menu_skin = menu_skin;
-        g_last_skin_ped = player_obj;
-        refresh_ped_skin_cache(player_obj);
+        g_last_skin_ped = player_ped;
+        refresh_ped_skin_cache(player_ped);
         refresh_ped_skin_cache(rt::ld<uint64_t>(rt::g_base + kCustomizePedOff));
         if (changed) {
             if (menu_skin == 0) g_trail_mode.store(0);
@@ -1062,6 +1170,47 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
     g_ctx.use_dir    = 0;
     g_ctx.fov_boost  = (14.0f + target_mult * 0.5f) * ratio;
 
+    // Flash Run-on-Water (exact Payback 3 water query 0x38fc08 + buoyancy/swim clear from hooked_boia @ 0x4d55b8):
+    // While running fast with Flash active, feet skim right across the water surface; stop/slow down -> sink & swim!
+    bool running_on_water = false;
+    float water_y = 0.0f;
+    float surf_y  = 0.0f;
+    if (c && rt::ld<int16_t>(player_obj + 0x600ULL) > 0 && rt::ld<uint8_t>(player_obj + 0x7e4ULL) != 7u) {
+        alignas(16) float probe[4] = {px, py - 0.81f, pz, 0.0f};
+        rt::Ctx saved = *c;
+        rt::call(c, rt::g_base + kWaterHeightOff, reinterpret_cast<uint64_t>(probe));
+        water_y = rt::lane<float>(c->vr[0], 0);
+        *c = saved;
+        if (std::isfinite(water_y)) {
+            surf_y = water_y + 0.88f;
+            const bool fast_enough = moving_input && (g_smooth_spd >= 3.2f || hspd_raw > 0.010f);
+            if (fast_enough && py <= surf_y + 0.45f) {
+                running_on_water = true;
+                if (py < surf_y || (py <= surf_y + 0.16f && vy <= 0.05f)) {
+                    rt::st<float>(player_obj + 0x1d0ULL, surf_y);
+                    rt::st<float>(player_obj + 0xacULL,  surf_y);
+                    if (vy < 0.0f) rt::st<float>(player_obj + 0x214ULL, 0.0f);
+                    g_was_grounded = true; // allows jumping right off the water!
+                }
+                // Clear buoyancy & swimming state (exact hooked_boia @ 0x4d55b8..0x4d55f4)
+                rt::st<uint32_t>(player_obj + 0x274ULL, 0u);
+                rt::st<uint32_t>(player_obj + 0x278ULL, 0u);
+                rt::st<uint32_t>(player_obj + 0x27cULL, 0u);
+                rt::st<uint32_t>(player_obj + 0x280ULL, 0u);
+                rt::st<uint32_t>(player_obj + 0x284ULL, 0u);
+                if (rt::ld<uint8_t>(player_obj + 0x5e3ULL) != 0u) {
+                    rt::st<uint8_t>(player_obj + 0x5e3ULL, 0u);
+                    const uint32_t st604 = rt::ld<uint32_t>(player_obj + 0x604ULL);
+                    if (rt::ld<uint32_t>(player_obj + 0xadcULL) != st604) {
+                        rt::st<uint32_t>(player_obj + 0xadcULL, st604);
+                        rt::st<uint64_t>(player_obj + 0xb08ULL, 0ULL);
+                        rt::st<uint8_t>(player_obj + 0xb10ULL, 0u);
+                    }
+                }
+            }
+        }
+    }
+
     // Super Jump: fires ONCE per ground->air takeoff (prevents launching into outer space!)
     if (std::fabs(vy) < 0.015f) {
         g_was_grounded = true;
@@ -1077,7 +1226,7 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
     if (c && player_idx >= 0 && moving_input && hspd_raw > 0.004f) {
         const int extra_steps = std::max(1, kSubsteps[tier] - 1);
         const float cur_vy = rt::ld<float>(player_obj + 0x214ULL);
-        const float sub_vy = (std::fabs(cur_vy) < 0.05f) ? 0.0f : (cur_vy / static_cast<float>(kSubsteps[tier]));
+        const float sub_vy = (running_on_water || std::fabs(cur_vy) < 0.05f) ? 0.0f : (cur_vy / static_cast<float>(kSubsteps[tier]));
         const float sub_vx = vx * 1.35f;
         const float sub_vz = vz * 1.35f;
         rt::Ctx saved = *c;
@@ -1086,10 +1235,18 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
             rt::st<float>(player_obj + 0x214ULL, sub_vy);
             rt::st<float>(player_obj + 0x218ULL, sub_vz);
             rt::call(c, rt::g_base + kOrigPhysicsOff, static_cast<uint64_t>(player_idx), player_obj);
+            if (running_on_water) {
+                if (rt::ld<float>(player_obj + 0x1d0ULL) < surf_y) {
+                    rt::st<float>(player_obj + 0x1d0ULL, surf_y);
+                    rt::st<float>(player_obj + 0xacULL,  surf_y);
+                }
+                rt::st<uint32_t>(player_obj + 0x274ULL, 0u);
+                rt::st<uint8_t>(player_obj + 0x5e3ULL, 0u);
+            }
         }
         *c = saved;
         rt::st<float>(player_obj + 0x210ULL, vx);
-        rt::st<float>(player_obj + 0x214ULL, cur_vy);
+        rt::st<float>(player_obj + 0x214ULL, running_on_water ? std::max(0.0f, cur_vy) : cur_vy);
         rt::st<float>(player_obj + 0x218ULL, vz);
     }
 
@@ -1098,14 +1255,14 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
     const float fpz = rt::ld<float>(player_obj + 0x1d4ULL);
 
     const int tmode = g_trail_mode.load();
-    if (tmode < 5 && moving_input && hspd_raw > 0.008f) {
+    if ((tmode < 5 || running_on_water) && moving_input && hspd_raw > 0.008f) {
         const uint32_t col = lightning_color_for(tmode, target_mult);
         const float inv_h = 1.0f / std::max(hspd_raw, 0.008f);
         const float dx_dir = vx * inv_h;
         const float dz_dir = vz * inv_h;
-        uint32_t n = static_cast<uint32_t>(12 + ratio * 24.0f);
-        if (n > 90) n = 90;
-        g_pbuf.count = n;
+        uint32_t n = (tmode < 5) ? static_cast<uint32_t>(12 + ratio * 24.0f) : 0u;
+        if (n > 72) n = 72;
+        uint32_t total_n = n;
         for (uint32_t i = 0; i < n; ++i) {
             auto& pt = g_pbuf.items[i];
             float t = static_cast<float>(i) / static_cast<float>(n);
@@ -1120,7 +1277,26 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
             pt.life = 0.18f + rng_f() * 0.24f;
             pt.kind = 0x83;
         }
-        g_ctx.particle_buf = reinterpret_cast<uint64_t>(&g_pbuf);
+        // Add white/cyan water splash spray right at the Flash's feet when sprinting over water!
+        if (running_on_water) {
+            const uint32_t splash = 18u;
+            for (uint32_t j = 0; j < splash && total_n < 96u; ++j, ++total_n) {
+                auto& pt = g_pbuf.items[total_n];
+                float t = static_cast<float>(j) / static_cast<float>(splash);
+                pt.x = fpx - dx_dir * t * 2.2f + (rng_f() - 0.5f) * 0.85f;
+                pt.y = water_y + 0.08f + rng_f() * 0.35f;
+                pt.z = fpz - dz_dir * t * 2.2f + (rng_f() - 0.5f) * 0.85f;
+                pt.vx = -dx_dir * 2.2f + (rng_f() - 0.5f) * 3.0f;
+                pt.vy = 0.8f + rng_f() * 2.0f;
+                pt.vz = -dz_dir * 2.2f + (rng_f() - 0.5f) * 3.0f;
+                pt.size = 0.22f + rng_f() * 0.24f;
+                pt.color = (j & 1u) ? 0xD8E8FFFFu : 0xC890E0FFu;
+                pt.life = 0.22f + rng_f() * 0.22f;
+                pt.kind = 0x83;
+            }
+        }
+        g_pbuf.count = total_n;
+        g_ctx.particle_buf = total_n ? reinterpret_cast<uint64_t>(&g_pbuf) : 0;
     } else {
         g_pbuf.count = 0;
         g_ctx.particle_buf = 0;
