@@ -9,17 +9,21 @@ namespace rt { struct Ctx; }
 
 namespace host::animax {
 
+// Plays the custom AnimaX opening animation (corrida.bin + corpos.webp + fx.webp + OGG audio)
+// if present in <assets>/animax/. Any key, click, or gamepad button skips immediately.
+void play_intro(const std::string& assets_dir, int width, int height, bool fullscreen);
+
 // Detects modded AnimaX 3.0.6 libpayback3.so (code-cave signature at 0x115e60)
 // and loads original Speed-Force OGG audio clips from <assets>/animax/.
 void init(const std::string& assets_dir);
 
 bool detected();
 
-// Hotkeys:
-//   F5 / L3 (on foot) : Toggle AnimaX Flash Speed Mode (player-only substeps + native mod caves 0x570d7c / 0x5704a8 / 0x5703d8)
-//   F6                : Cycle Flash Speed (3x / 5x / 8x / 12x)
-//   F7                : Toggle Super Jump
-//   F8                : Cycle 3D Lightning Color (Red Reverse Flash / Yellow Flash / Blue Zoom / Off)
+// Hotkeys (also synced with the in-game Pause -> MODS menu!):
+//   F5 / L3 (on foot) : Toggle AnimaX Super Speed (synced with MODS -> SUPER VELOCIDADE)
+//   F6                : Cycle Flash Speed (3x / 6x / 10x / 14x / 18x / 24x)
+//   F7                : Toggle Super Jump (synced with MODS -> MODO DE MOVIMENTOS)
+//   F8                : Cycle 3D Lightning Color (Dynamic / Red Reverse Flash / Yellow Flash / Blue Zoom / Purple 24x / Off)
 bool on_key_down(SDL_Scancode sc);
 bool on_pad_down(SDL_GamepadButton btn, bool on_foot);
 

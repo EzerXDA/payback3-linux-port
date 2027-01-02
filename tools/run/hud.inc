@@ -452,9 +452,9 @@ void draw_help(rt::Ctx* c) {
         }
         if (host::animax::detected() && m == FOOT) {
             const bool pt = g_cfg.locale.compare(0, 2, "pt") == 0;
-            lines.emplace_back(pt ? "Modo Flash (AnimaX)" : tr("Flash Mode (AnimaX)", "Modo Flash (AnimaX)"), "F5 / L3");
-            lines.emplace_back(pt ? "Velocidade Flash (3x-12x)" : tr("Flash Speed (3x-12x)", "Velocidad Flash (3x-12x)"), "F6");
-            lines.emplace_back(pt ? "Super Pulo (Flash)" : tr("Super Jump (Flash)", "Súper Salto (Flash)"), "F7");
+            lines.emplace_back(pt ? "Modo Flash / Pausa > MODS" : tr("Flash Mode / Pause > MODS", "Modo Flash / Pausa > MODS"), "F5 / L3");
+            lines.emplace_back(pt ? "Velocidade Flash (3x-24x)" : tr("Flash Speed (3x-24x)", "Velocidad Flash (3x-24x)"), "F6");
+            lines.emplace_back(pt ? "Super Pulo (MODS)" : tr("Super Jump (MODS)", "Súper Salto (MODS)"), "F7");
             lines.emplace_back(pt ? "Cor dos Raios 3D" : tr("3D Lightning Color", "Color de Rayos 3D"), "F8");
         }
     }

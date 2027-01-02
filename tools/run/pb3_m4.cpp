@@ -347,6 +347,8 @@ int main(int argc, char** argv) {
 #endif
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) { std::fprintf(stderr, "[sdl] SDL_Init: %s\n", SDL_GetError()); return 1; }
+    // Custom AnimaX APK opening animation (corrida.bin + corpos.webp + fx.webp + OGG) before launching Vulkan
+    host::animax::play_intro(p.assets, cfg.width, cfg.height, cfg.screen != host::WINDOWED);
     rt::android::Device& dev = rt::android::device();
     g_dpi = cfg.dpi;
     dev.language = cfg.locale.substr(0, 2);
