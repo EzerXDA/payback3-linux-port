@@ -96,32 +96,111 @@ std::atomic<bool> g_super_jump{false};
 std::atomic<int>  g_trail_mode{0};   // 0=Dinamico(APK), 1=Vermelho(Reverso), 2=Amarelo(Flash), 3=Azul(Zoom), 4=Roxo(24x), 5=Off
 std::atomic<int>  g_time_mode{0};    // 0=Normal, 1=Camera Lenta (25%), 2=Tempo Parado (Flash Time!)
 
-constexpr const char* kTimeNames[3] = {"Normal (100%)", "Camera Lenta (25%)", "Tempo Parado (Flash Time!)"};
+constexpr const char* kTimeNames[3] = {"Normal (100%)", "Camera Lenta (20%)", "Tempo Parado (Estatua!)"};
 
 struct FrozenObj {
     uint64_t ptr = 0;
+    float mat[0x2d]{};   // 0x000..0x0b4 (3D orientation matrix + render pos)
     float x = 0, y = 0, z = 0;
     float vx = 0, vy = 0, vz = 0;
+    float avx = 0, avy = 0, avz = 0;
+    float anim[32]{};    // 0x558..0x5d8 (all ped animation phase/cycle/limb floats from 0x125254)
 };
 constexpr int kMaxFrozen = 1024;
 FrozenObj g_frozen[kMaxFrozen];
 int g_last_time_mode = 0;
-uint32_t g_dil_frame = 0;
+
+// Saved original ped appearance (+0xa86..0xae6) for SKINS restore
+bool g_saved_outfit = false;
+uint8_t g_orig_outfit[0x60]{};
+
+static void apply_ped_outfit_preset(uint64_t ped, int32_t skin_id) {
+    if (!ped) return;
+    const uint64_t app = ped + 0xa86ULL;
+    if (!g_saved_outfit) {
+        for (int i = 0; i < 0x60; ++i) g_orig_outfit[i] = rt::ld<uint8_t>(app + i);
+        g_saved_outfit = true;
+    }
+    if (skin_id == 0) {
+        for (int i = 0; i < 0x60; ++i) rt::st<uint8_t>(app + i, g_orig_outfit[i]);
+    } else if (skin_id == 1) {
+        // Flash (Red / Gold preset)
+        rt::st<uint8_t>(app + 0x3d, 3);  // headgear/mask
+        rt::st<uint8_t>(app + 0x3e, 4);  // suit top
+        rt::st<uint8_t>(app + 0x42, 2);  // pants
+        rt::st<uint8_t>(app + 0x44, 1);  // primary color (red)
+        rt::st<uint8_t>(app + 0x45, 4);  // secondary color (yellow/gold)
+    } else if (skin_id == 2) {
+        // Reverse Flash (Yellow / Red preset)
+        rt::st<uint8_t>(app + 0x3d, 3);
+        rt::st<uint8_t>(app + 0x3e, 4);
+        rt::st<uint8_t>(app + 0x42, 2);
+        rt::st<uint8_t>(app + 0x44, 4);  // primary color (yellow)
+        rt::st<uint8_t>(app + 0x45, 1);  // secondary color (red)
+    } else if (skin_id == 3) {
+        // Zoom (Dark / Blue preset)
+        rt::st<uint8_t>(app + 0x3d, 5);
+        rt::st<uint8_t>(app + 0x3e, 6);
+        rt::st<uint8_t>(app + 0x42, 3);
+        rt::st<uint8_t>(app + 0x44, 0);  // primary color (black/dark)
+        rt::st<uint8_t>(app + 0x45, 3);  // secondary color (blue)
+    }
+    if (rt::ld<uint8_t>(ped + 0xa84ULL) != 0) {
+        rt::st<uint64_t>(ped + 0xb08ULL, 0ULL);
+        rt::st<uint8_t>(ped + 0xb10ULL, 0u);
+    }
+}
+
+static void capture_frozen(FrozenObj& fr, uint64_t obj) {
+    fr.ptr = obj;
+    for (int k = 0; k < 0x2d; ++k) fr.mat[k] = rt::ld<float>(obj + static_cast<uint64_t>(k) * 4ULL);
+    fr.x   = rt::ld<float>(obj + 0x1ccULL);
+    fr.y   = rt::ld<float>(obj + 0x1d0ULL);
+    fr.z   = rt::ld<float>(obj + 0x1d4ULL);
+    fr.vx  = rt::ld<float>(obj + 0x210ULL);
+    fr.vy  = rt::ld<float>(obj + 0x214ULL);
+    fr.vz  = rt::ld<float>(obj + 0x218ULL);
+    fr.avx = rt::ld<float>(obj + 0x21cULL);
+    fr.avy = rt::ld<float>(obj + 0x220ULL);
+    fr.avz = rt::ld<float>(obj + 0x224ULL);
+    for (int k = 0; k < 32; ++k) fr.anim[k] = rt::ld<float>(obj + 0x558ULL + static_cast<uint64_t>(k) * 4ULL);
+}
+
+static void enforce_statue(const FrozenObj& fr, uint64_t obj) {
+    // Freeze 3D transform matrix + render position
+    for (int k = 0; k < 0x2d; ++k) rt::st<float>(obj + static_cast<uint64_t>(k) * 4ULL, fr.mat[k]);
+    // Freeze physics position & zero linear/angular velocity
+    rt::st<float>(obj + 0x1ccULL, fr.x);
+    rt::st<float>(obj + 0x1d0ULL, fr.y);
+    rt::st<float>(obj + 0x1d4ULL, fr.z);
+    rt::st<float>(obj + 0x210ULL, 0.0f);
+    rt::st<float>(obj + 0x214ULL, 0.0f);
+    rt::st<float>(obj + 0x218ULL, 0.0f);
+    rt::st<float>(obj + 0x21cULL, 0.0f);
+    rt::st<float>(obj + 0x220ULL, 0.0f);
+    rt::st<float>(obj + 0x224ULL, 0.0f);
+    // Freeze all ped skeletal/limb/idle animation floats + set native anim_done flag (+0x554 = 1)!
+    rt::st<uint8_t>(obj + 0x554ULL, 1u);
+    for (int k = 0; k < 32; ++k) rt::st<float>(obj + 0x558ULL + static_cast<uint64_t>(k) * 4ULL, fr.anim[k]);
+}
 
 static void clear_frozen_restore() {
     for (int i = 0; i < kMaxFrozen; ++i) {
         uint64_t p = g_frozen[i].ptr;
         if (p) {
-            // Restore saved velocity so cars/peds/projectiles resume motion smoothly!
+            rt::st<uint8_t>(p + 0x554ULL, 0u);
             rt::st<float>(p + 0x210ULL, g_frozen[i].vx);
             rt::st<float>(p + 0x214ULL, g_frozen[i].vy);
             rt::st<float>(p + 0x218ULL, g_frozen[i].vz);
+            rt::st<float>(p + 0x21cULL, g_frozen[i].avx);
+            rt::st<float>(p + 0x220ULL, g_frozen[i].avy);
+            rt::st<float>(p + 0x224ULL, g_frozen[i].avz);
             g_frozen[i].ptr = 0;
         }
     }
 }
 
-static void update_time_dilation(uint64_t player_obj) {
+static void update_time_dilation(uint64_t player_obj, bool post_pass) {
     const int mode = g_time_mode.load();
     if (mode == 0) {
         if (g_last_time_mode != 0) {
@@ -136,13 +215,10 @@ static void update_time_dilation(uint64_t player_obj) {
     int alive = rt::ld<int32_t>(rt::g_base + kObjectsAliveOff);
     if (alive <= 0 || alive > kMaxFrozen) alive = 512;
 
-    ++g_dil_frame;
-    // Slow-Mo (mode 1): allow world objects to advance 1 out of every 4 frames (~25% speed),
-    // freeze them on the other 3 frames!
-    // Time Stop (mode 2): keep all non-player objects frozen every frame!
-    const bool release_step = (mode == 1 && (g_dil_frame % 4u) == 0u);
-    const bool mode_changed = (mode != g_last_time_mode);
-    g_last_time_mode = mode;
+    const bool mode_changed = (!post_pass && mode != g_last_time_mode);
+    if (!post_pass) g_last_time_mode = mode;
+
+    constexpr float kSlowScale = 0.20f; // smooth 20% slow-mo at full 60 FPS!
 
     for (int i = 0; i < alive; ++i) {
         uint64_t obj = rt::ld<uint64_t>(arr + static_cast<uint64_t>(i) * 8ULL);
@@ -150,7 +226,6 @@ static void update_time_dilation(uint64_t player_obj) {
             g_frozen[i].ptr = 0;
             continue;
         }
-        // Skip passengers/objects attached to player
         if (rt::ld<uint64_t>(obj + 0x648ULL) == player_obj) {
             g_frozen[i].ptr = 0;
             continue;
@@ -158,33 +233,57 @@ static void update_time_dilation(uint64_t player_obj) {
 
         auto& fr = g_frozen[i];
         if (mode_changed || fr.ptr != obj) {
-            // Capture snapshot when freezing or when new object spawns
-            fr.ptr = obj;
-            fr.x  = rt::ld<float>(obj + 0x1ccULL);
-            fr.y  = rt::ld<float>(obj + 0x1d0ULL);
-            fr.z  = rt::ld<float>(obj + 0x1d4ULL);
+            capture_frozen(fr, obj);
+        }
+
+        if (mode == 2) {
+            // TIME STOP: 100% statue-frozen (both ctl_begin and pre-render post_pass)
+            enforce_statue(fr, obj);
+        } else if (mode == 1 && !post_pass) {
+            // SMOOTH SLOW-MO (20%): blend position, rotation, and animation phases smoothly every frame!
+            float nx = rt::ld<float>(obj + 0x1ccULL);
+            float ny = rt::ld<float>(obj + 0x1d0ULL);
+            float nz = rt::ld<float>(obj + 0x1d4ULL);
+            float dx = nx - fr.x, dy = ny - fr.y, dz = nz - fr.z;
+            if (dx * dx + dy * dy + dz * dz < 400.0f) {
+                fr.x += dx * kSlowScale;
+                fr.y += dy * kSlowScale;
+                fr.z += dz * kSlowScale;
+                rt::st<float>(obj + 0x1ccULL, fr.x);
+                rt::st<float>(obj + 0x1d0ULL, fr.y);
+                rt::st<float>(obj + 0x1d4ULL, fr.z);
+                rt::st<float>(obj + 0xa8ULL,  fr.x);
+                rt::st<float>(obj + 0xacULL,  fr.y);
+                rt::st<float>(obj + 0xb0ULL,  fr.z);
+            } else {
+                fr.x = nx; fr.y = ny; fr.z = nz;
+            }
+            // Scale linear velocity smoothly for slow motion
             fr.vx = rt::ld<float>(obj + 0x210ULL);
             fr.vy = rt::ld<float>(obj + 0x214ULL);
             fr.vz = rt::ld<float>(obj + 0x218ULL);
-        }
-
-        if (release_step) {
-            // Let this object take 1 real physics step at its saved velocity, then recapture next frame
-            rt::st<float>(obj + 0x210ULL, fr.vx);
-            rt::st<float>(obj + 0x214ULL, fr.vy);
-            rt::st<float>(obj + 0x218ULL, fr.vz);
-            fr.ptr = 0;
-        } else {
-            // Hold frozen in place!
-            rt::st<float>(obj + 0x1ccULL, fr.x);
-            rt::st<float>(obj + 0x1d0ULL, fr.y);
-            rt::st<float>(obj + 0x1d4ULL, fr.z);
-            rt::st<float>(obj + 0xa8ULL,  fr.x);
-            rt::st<float>(obj + 0xacULL,  fr.y);
-            rt::st<float>(obj + 0xb0ULL,  fr.z);
-            rt::st<float>(obj + 0x210ULL, 0.0f);
-            rt::st<float>(obj + 0x214ULL, 0.0f);
-            rt::st<float>(obj + 0x218ULL, 0.0f);
+            // Smoothly slow all ped animation phases/timers (+0x558..+0x5d8) to 20%!
+            for (int k = 0; k < 32; ++k) {
+                float cur = rt::ld<float>(obj + 0x558ULL + static_cast<uint64_t>(k) * 4ULL);
+                float d = cur - fr.anim[k];
+                if (std::isfinite(cur) && std::isfinite(d) && std::fabs(d) < 4.0f) {
+                    fr.anim[k] += d * kSlowScale;
+                    rt::st<float>(obj + 0x558ULL + static_cast<uint64_t>(k) * 4ULL, fr.anim[k]);
+                } else {
+                    fr.anim[k] = cur;
+                }
+            }
+            // Blend rotation matrix smoothly too (0x000..0x0a8)
+            for (int k = 0; k < 42; ++k) {
+                float cur = rt::ld<float>(obj + static_cast<uint64_t>(k) * 4ULL);
+                float d = cur - fr.mat[k];
+                if (std::isfinite(cur) && std::fabs(d) < 1.5f) {
+                    fr.mat[k] += d * kSlowScale;
+                    rt::st<float>(obj + static_cast<uint64_t>(k) * 4ULL, fr.mat[k]);
+                } else {
+                    fr.mat[k] = cur;
+                }
+            }
         }
     }
 }
@@ -657,8 +756,8 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
     }
     if (menu_skin != g_last_menu_skin) {
         g_last_menu_skin = menu_skin;
-        refresh_ped_skin_cache(player_obj);
-        refresh_ped_skin_cache(rt::ld<uint64_t>(rt::g_base + kCustomizePedOff));
+        apply_ped_outfit_preset(player_obj, menu_skin);
+        apply_ped_outfit_preset(rt::ld<uint64_t>(rt::g_base + kCustomizePedOff), menu_skin);
         // Automatically align lightning palette to chosen skin (0=Dynamic, 1=Yellow, 2=Red Reverse, 3=Blue Zoom)
         if (menu_skin == 0) g_trail_mode.store(0);
         else if (menu_skin == 1) g_trail_mode.store(2);
@@ -669,7 +768,7 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
     }
 
     // 2) Apply IMORTAL, MUNIÇÃO INFINITA, RENASCER APÓS MORTE, and Time Dilation (F9/F10)
-    update_time_dilation(player_obj);
+    update_time_dilation(player_obj, false);
     if (player_obj) {
         const int16_t hp = rt::ld<int16_t>(player_obj + 0x600ULL);
         const uint8_t state = rt::ld<uint8_t>(player_obj + 0x7e4ULL);
@@ -854,6 +953,13 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
     if (ratio > 0.35f && (now_s - g_last_zap_s) > 0.70) {
         play_clip(g_zap[g_zap_rr.fetch_add(1) % 3], 0.44f);
         g_last_zap_s = now_s;
+    }
+}
+
+void post_frame_freeze(uint64_t player_obj) {
+    if (!g_detected.load() || !rt::g_base) return;
+    if (g_time_mode.load() == 2) {
+        update_time_dilation(player_obj, true);
     }
 }
 

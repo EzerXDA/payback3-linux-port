@@ -238,6 +238,7 @@ float g_panel_width = 0;     // panel de un evento o de una tienda
 bool g_in_hud = false;       // dibujando el HUD de la partida: el minimapa de los mapas de los menús no cambia
 bool hud_a(rt::Ctx* c) {
     if (g_in_hud) return false;
+    host::animax::post_frame_freeze(player_object());
     float weapons = 0;
     for (int i = 0; i < 12; i++) weapons += (int32_t)ask(c, g::fnAmmo, rd<uint32_t>(g::kPlayer), (uint64_t)i) > 0 ? 44 : 0;   // la tira de armas: 44 dp cada una, medido
     g_now = fit_sizes({factor(&Config::hud_scale), factor(&Config::minimap_scale)}, (float)device().width / ui_scale(), std::max({weapons, g_vehicle_width, g_panel_width}));

@@ -32,6 +32,9 @@ bool on_pad_down(SDL_GamepadButton btn, bool on_foot);
 // Called every gameplay frame from input.cpp on the game thread
 void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool moving_input, float dt);
 
+// Called just before HUD/render in hud_a to enforce statue-frozen poses during Time Stop
+void post_frame_freeze(uint64_t player_obj);
+
 // Mixes active AnimaX .ogg clips directly into SDL3 S16LE stereo audio output
 void mix_s16le(int16_t* dst, size_t total_samples);
 
