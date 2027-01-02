@@ -100,101 +100,64 @@ constexpr const char* kTimeNames[3] = {"Normal (100%)", "Camera Lenta (20%)", "T
 
 struct FrozenObj {
     uint64_t ptr = 0;
-    float mat[0x2d]{};   // 0x000..0x0b4 (3D orientation matrix + render pos)
+    bool is_ped = false;
     float x = 0, y = 0, z = 0;
     float vx = 0, vy = 0, vz = 0;
-    float avx = 0, avy = 0, avz = 0;
-    float anim[32]{};    // 0x558..0x5d8 (all ped animation phase/cycle/limb floats from 0x125254)
+    float anim[10]{}; // ONLY the 10 verified ped animation floats from 0x125254!
+};
+constexpr uint64_t kPedAnimOffs[10] = {
+    0x558, 0x55c, 0x560, 0x564, 0x568, 0x56c, 0x5a8, 0x5c4, 0x5c8, 0x5cc
 };
 constexpr int kMaxFrozen = 1024;
 FrozenObj g_frozen[kMaxFrozen];
 int g_last_time_mode = 0;
 
-// Saved original ped appearance (+0xa86..0xae6) for SKINS restore
-bool g_saved_outfit = false;
-uint8_t g_orig_outfit[0x60]{};
-
-static void apply_ped_outfit_preset(uint64_t ped, int32_t skin_id) {
-    if (!ped) return;
-    const uint64_t app = ped + 0xa86ULL;
-    if (!g_saved_outfit) {
-        for (int i = 0; i < 0x60; ++i) g_orig_outfit[i] = rt::ld<uint8_t>(app + i);
-        g_saved_outfit = true;
-    }
-    if (skin_id == 0) {
-        for (int i = 0; i < 0x60; ++i) rt::st<uint8_t>(app + i, g_orig_outfit[i]);
-    } else if (skin_id == 1) {
-        // Flash (Red / Gold preset)
-        rt::st<uint8_t>(app + 0x3d, 3);  // headgear/mask
-        rt::st<uint8_t>(app + 0x3e, 4);  // suit top
-        rt::st<uint8_t>(app + 0x42, 2);  // pants
-        rt::st<uint8_t>(app + 0x44, 1);  // primary color (red)
-        rt::st<uint8_t>(app + 0x45, 4);  // secondary color (yellow/gold)
-    } else if (skin_id == 2) {
-        // Reverse Flash (Yellow / Red preset)
-        rt::st<uint8_t>(app + 0x3d, 3);
-        rt::st<uint8_t>(app + 0x3e, 4);
-        rt::st<uint8_t>(app + 0x42, 2);
-        rt::st<uint8_t>(app + 0x44, 4);  // primary color (yellow)
-        rt::st<uint8_t>(app + 0x45, 1);  // secondary color (red)
-    } else if (skin_id == 3) {
-        // Zoom (Dark / Blue preset)
-        rt::st<uint8_t>(app + 0x3d, 5);
-        rt::st<uint8_t>(app + 0x3e, 6);
-        rt::st<uint8_t>(app + 0x42, 3);
-        rt::st<uint8_t>(app + 0x44, 0);  // primary color (black/dark)
-        rt::st<uint8_t>(app + 0x45, 3);  // secondary color (blue)
-    }
-    if (rt::ld<uint8_t>(ped + 0xa84ULL) != 0) {
-        rt::st<uint64_t>(ped + 0xb08ULL, 0ULL);
-        rt::st<uint8_t>(ped + 0xb10ULL, 0u);
-    }
+static bool is_ped_object(uint64_t obj) {
+    if (!obj) return false;
+    uint64_t type = rt::ld<uint64_t>(obj + 0x18ULL);
+    if (type < 0x10000ULL || (type & 7ULL) != 0ULL) return false;
+    return rt::ld<uint8_t>(type + 0x41ULL) == 1u;
 }
 
 static void capture_frozen(FrozenObj& fr, uint64_t obj) {
-    fr.ptr = obj;
-    for (int k = 0; k < 0x2d; ++k) fr.mat[k] = rt::ld<float>(obj + static_cast<uint64_t>(k) * 4ULL);
-    fr.x   = rt::ld<float>(obj + 0x1ccULL);
-    fr.y   = rt::ld<float>(obj + 0x1d0ULL);
-    fr.z   = rt::ld<float>(obj + 0x1d4ULL);
-    fr.vx  = rt::ld<float>(obj + 0x210ULL);
-    fr.vy  = rt::ld<float>(obj + 0x214ULL);
-    fr.vz  = rt::ld<float>(obj + 0x218ULL);
-    fr.avx = rt::ld<float>(obj + 0x21cULL);
-    fr.avy = rt::ld<float>(obj + 0x220ULL);
-    fr.avz = rt::ld<float>(obj + 0x224ULL);
-    for (int k = 0; k < 32; ++k) fr.anim[k] = rt::ld<float>(obj + 0x558ULL + static_cast<uint64_t>(k) * 4ULL);
+    fr.ptr    = obj;
+    fr.is_ped = is_ped_object(obj);
+    fr.x      = rt::ld<float>(obj + 0x1ccULL);
+    fr.y      = rt::ld<float>(obj + 0x1d0ULL);
+    fr.z      = rt::ld<float>(obj + 0x1d4ULL);
+    fr.vx     = rt::ld<float>(obj + 0x210ULL);
+    fr.vy     = rt::ld<float>(obj + 0x214ULL);
+    fr.vz     = rt::ld<float>(obj + 0x218ULL);
+    if (fr.is_ped) {
+        for (int k = 0; k < 10; ++k) fr.anim[k] = rt::ld<float>(obj + kPedAnimOffs[k]);
+    }
 }
 
 static void enforce_statue(const FrozenObj& fr, uint64_t obj) {
-    // Freeze 3D transform matrix + render position
-    for (int k = 0; k < 0x2d; ++k) rt::st<float>(obj + static_cast<uint64_t>(k) * 4ULL, fr.mat[k]);
-    // Freeze physics position & zero linear/angular velocity
+    // ONLY touch verified position, velocity, and ped animation floats (NEVER pointers in 0x000..0x0a7!)
     rt::st<float>(obj + 0x1ccULL, fr.x);
     rt::st<float>(obj + 0x1d0ULL, fr.y);
     rt::st<float>(obj + 0x1d4ULL, fr.z);
+    rt::st<float>(obj + 0xa8ULL,  fr.x);
+    rt::st<float>(obj + 0xacULL,  fr.y);
+    rt::st<float>(obj + 0xb0ULL,  fr.z);
     rt::st<float>(obj + 0x210ULL, 0.0f);
     rt::st<float>(obj + 0x214ULL, 0.0f);
     rt::st<float>(obj + 0x218ULL, 0.0f);
-    rt::st<float>(obj + 0x21cULL, 0.0f);
-    rt::st<float>(obj + 0x220ULL, 0.0f);
-    rt::st<float>(obj + 0x224ULL, 0.0f);
-    // Freeze all ped skeletal/limb/idle animation floats + set native anim_done flag (+0x554 = 1)!
-    rt::st<uint8_t>(obj + 0x554ULL, 1u);
-    for (int k = 0; k < 32; ++k) rt::st<float>(obj + 0x558ULL + static_cast<uint64_t>(k) * 4ULL, fr.anim[k]);
+    if (fr.is_ped) {
+        rt::st<uint8_t>(obj + 0x554ULL, 1u); // native 0x125290 anim skip flag!
+        for (int k = 0; k < 10; ++k) rt::st<float>(obj + kPedAnimOffs[k], fr.anim[k]);
+    }
 }
 
 static void clear_frozen_restore() {
     for (int i = 0; i < kMaxFrozen; ++i) {
         uint64_t p = g_frozen[i].ptr;
         if (p) {
-            rt::st<uint8_t>(p + 0x554ULL, 0u);
+            if (g_frozen[i].is_ped) rt::st<uint8_t>(p + 0x554ULL, 0u);
             rt::st<float>(p + 0x210ULL, g_frozen[i].vx);
             rt::st<float>(p + 0x214ULL, g_frozen[i].vy);
             rt::st<float>(p + 0x218ULL, g_frozen[i].vz);
-            rt::st<float>(p + 0x21cULL, g_frozen[i].avx);
-            rt::st<float>(p + 0x220ULL, g_frozen[i].avy);
-            rt::st<float>(p + 0x224ULL, g_frozen[i].avz);
             g_frozen[i].ptr = 0;
         }
     }
@@ -237,15 +200,15 @@ static void update_time_dilation(uint64_t player_obj, bool post_pass) {
         }
 
         if (mode == 2) {
-            // TIME STOP: 100% statue-frozen (both ctl_begin and pre-render post_pass)
+            // TIME STOP: 100% safe statue-frozen
             enforce_statue(fr, obj);
         } else if (mode == 1 && !post_pass) {
-            // SMOOTH SLOW-MO (20%): blend position, rotation, and animation phases smoothly every frame!
+            // SMOOTH SLOW-MO (20%): blend ONLY verified pos & ped anim floats!
             float nx = rt::ld<float>(obj + 0x1ccULL);
             float ny = rt::ld<float>(obj + 0x1d0ULL);
             float nz = rt::ld<float>(obj + 0x1d4ULL);
             float dx = nx - fr.x, dy = ny - fr.y, dz = nz - fr.z;
-            if (dx * dx + dy * dy + dz * dz < 400.0f) {
+            if (std::isfinite(dx) && std::isfinite(dy) && std::isfinite(dz) && (dx * dx + dy * dy + dz * dz < 400.0f)) {
                 fr.x += dx * kSlowScale;
                 fr.y += dy * kSlowScale;
                 fr.z += dz * kSlowScale;
@@ -258,30 +221,19 @@ static void update_time_dilation(uint64_t player_obj, bool post_pass) {
             } else {
                 fr.x = nx; fr.y = ny; fr.z = nz;
             }
-            // Scale linear velocity smoothly for slow motion
             fr.vx = rt::ld<float>(obj + 0x210ULL);
             fr.vy = rt::ld<float>(obj + 0x214ULL);
             fr.vz = rt::ld<float>(obj + 0x218ULL);
-            // Smoothly slow all ped animation phases/timers (+0x558..+0x5d8) to 20%!
-            for (int k = 0; k < 32; ++k) {
-                float cur = rt::ld<float>(obj + 0x558ULL + static_cast<uint64_t>(k) * 4ULL);
-                float d = cur - fr.anim[k];
-                if (std::isfinite(cur) && std::isfinite(d) && std::fabs(d) < 4.0f) {
-                    fr.anim[k] += d * kSlowScale;
-                    rt::st<float>(obj + 0x558ULL + static_cast<uint64_t>(k) * 4ULL, fr.anim[k]);
-                } else {
-                    fr.anim[k] = cur;
-                }
-            }
-            // Blend rotation matrix smoothly too (0x000..0x0a8)
-            for (int k = 0; k < 42; ++k) {
-                float cur = rt::ld<float>(obj + static_cast<uint64_t>(k) * 4ULL);
-                float d = cur - fr.mat[k];
-                if (std::isfinite(cur) && std::fabs(d) < 1.5f) {
-                    fr.mat[k] += d * kSlowScale;
-                    rt::st<float>(obj + static_cast<uint64_t>(k) * 4ULL, fr.mat[k]);
-                } else {
-                    fr.mat[k] = cur;
+            if (fr.is_ped) {
+                for (int k = 0; k < 10; ++k) {
+                    float cur = rt::ld<float>(obj + kPedAnimOffs[k]);
+                    float d = cur - fr.anim[k];
+                    if (std::isfinite(cur) && std::isfinite(d) && std::fabs(d) < 4.0f) {
+                        fr.anim[k] += d * kSlowScale;
+                        rt::st<float>(obj + kPedAnimOffs[k], fr.anim[k]);
+                    } else {
+                        fr.anim[k] = cur;
+                    }
                 }
             }
         }
@@ -756,14 +708,14 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
     }
     if (menu_skin != g_last_menu_skin) {
         g_last_menu_skin = menu_skin;
-        apply_ped_outfit_preset(player_obj, menu_skin);
-        apply_ped_outfit_preset(rt::ld<uint64_t>(rt::g_base + kCustomizePedOff), menu_skin);
+        refresh_ped_skin_cache(player_obj);
+        refresh_ped_skin_cache(rt::ld<uint64_t>(rt::g_base + kCustomizePedOff));
         // Automatically align lightning palette to chosen skin (0=Dynamic, 1=Yellow, 2=Red Reverse, 3=Blue Zoom)
         if (menu_skin == 0) g_trail_mode.store(0);
         else if (menu_skin == 1) g_trail_mode.store(2);
         else if (menu_skin == 2) g_trail_mode.store(1);
         else if (menu_skin == 3) g_trail_mode.store(3);
-        std::fprintf(stderr, "[animax] Menu MODS -> Skin #%d aplicada (raios=%s)\n",
+        std::fprintf(stderr, "[animax] Menu MODS -> Skin #%d selecionada (raios=%s)\n",
                      menu_skin, kTrailNames[g_trail_mode.load()]);
     }
 
