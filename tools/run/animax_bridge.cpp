@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -191,19 +192,14 @@ static bool load_skins_from_mod_so(const std::string& assets_dir) {
     return g_skins_loaded;
 }
 
-static uint64_t guest_malloc(rt::Ctx* c, uint64_t sz) {
-    rt::Ctx saved = *c;
-    rt::call(c, rt::g_base + kGuestMallocOff, sz);
-    uint64_t ptr = c->x[0];
-    *c = saved;
-    return ptr;
+static uint64_t guest_malloc(rt::Ctx*, uint64_t sz) {
+    // Guest malloc/free in payback3-up map directly to host std::malloc / std::free (runtime/shims.cpp)!
+    return reinterpret_cast<uint64_t>(std::malloc(static_cast<size_t>(sz ? sz : 1)));
 }
 
-static void guest_free(rt::Ctx* c, uint64_t ptr) {
+static void guest_free(rt::Ctx*, uint64_t ptr) {
     if (!ptr) return;
-    rt::Ctx saved = *c;
-    rt::call(c, rt::g_base + kGuestFreeOff, ptr);
-    *c = saved;
+    std::free(reinterpret_cast<void*>(ptr));
 }
 
 // Direct C++ port of sk_calc (0x4c4500..0x4c52b0) replacing MeshOut* slot 1 with the real 3D suit
@@ -303,7 +299,8 @@ static void apply_3d_skin_mesh(rt::Ctx* c, uint64_t mesh_out, int32_t skin_id) {
     rt::st<uint32_t>(mesh_out + 0x5b0ULL, 0u);
 }
 
-// ---------------- Native Recompiler Hooks (exact equivalents of dil_loop, dil_anim, sk_calc!) ----------------
+// ---------------- Native Recompiler Hooks (exact equivalents of dil_loop 0x2d5718->0x2d56f4, phys, anim, sk_calc!) ----------------
+float g_loop_acc[2048]{};
 float g_phys_acc[2048]{};
 float g_anim_acc[2048]{};
 
@@ -312,8 +309,13 @@ static bool is_player_or_mount(uint64_t obj, uint64_t player) {
     if (obj == player) return true;
     uint64_t pveh = rt::ld<uint64_t>(player + 0x648ULL);
     if (pveh && obj == pveh) return true;
-    uint64_t oveh = rt::ld<uint64_t>(obj + 0x648ULL);
-    if (oveh && (oveh == player || (pveh && oveh == pveh))) return true;
+    // IMPORTANT: Do NOT exempt projectiles/bullets whose owner (+0x648) is player!
+    // Only exempt passengers riding inside the player's current vehicle.
+    if (pveh && rt::ld<uint64_t>(obj + 0x648ULL) == pveh) {
+        uint64_t ty = rt::ld<uint64_t>(obj + 0x18ULL);
+        if (ty >= 0x10000ULL && (ty & 7ULL) == 0 && rt::ld<uint8_t>(ty + 0x41ULL) == 1u)
+            return true;
+    }
     return false;
 }
 
@@ -356,6 +358,27 @@ bool hook_cb_anim(rt::Ctx* c) {
     g_anim_acc[slot] -= static_cast<float>(out_ticks);
     if (out_ticks <= 0) return true;
     c->x[1] = static_cast<uint64_t>(out_ticks);
+    return false;
+}
+
+// Exact C++ port of libANIMAXMODS.so dil_loop (hook at 0x2d5718 -> goto L_2d56f4):
+// Skips the ENTIRE world object update loop for every non-player object (bullets, rockets, grenades, NPCs, cars, AI)!
+// Shoot while Time Stop (F10) is active -> bullets hang frozen in mid-air -> unfreeze -> bullets fly and hit!
+bool hook_cb_loop(rt::Ctx* c) {
+    const int mode = g_time_mode.load(std::memory_order_relaxed);
+    if (mode == 0) return false;
+    const uint64_t idx = c->x[8];
+    const uint64_t tbl = c->x[28];
+    if (!tbl || idx >= 2048ULL) return false;
+    const uint64_t obj = rt::ld<uint64_t>(tbl + (idx << 3));
+    const uint64_t player = g_cur_player.load(std::memory_order_relaxed);
+    if (!obj || is_player_or_mount(obj, player)) return false;
+
+    if (mode == 2) return true; // TIME STOP: bullets, NPCs, cars & AI 100% frozen in mid-air!
+    const uint32_t slot = static_cast<uint32_t>(idx & 2047ULL);
+    g_loop_acc[slot] += 0.25f;
+    if (g_loop_acc[slot] < 1.0f) return true;
+    g_loop_acc[slot] -= 1.0f;
     return false;
 }
 
@@ -410,13 +433,14 @@ static void wire_native_hooks() {
         return true;
     };
     int n = 0;
+    n += bind("hook_animax_loop", hook_cb_loop) ? 1 : 0;
     n += bind("hook_animax_phys", hook_cb_phys) ? 1 : 0;
     n += bind("hook_animax_anim", hook_cb_anim) ? 1 : 0;
     n += bind("hook_animax_skin_play", hook_cb_skin_play) ? 1 : 0;
     n += bind("hook_animax_skin_cust", hook_cb_skin_cust) ? 1 : 0;
     if (n > 0) {
         g_hooks_wired.store(true);
-        std::fprintf(stderr, "[animax] %d/4 hooks nativos conectados no libpb3.so (dil_loop + dil_anim + sk_calc 3D)!\n", n);
+        std::fprintf(stderr, "[animax] %d/5 hooks nativos conectados no libpb3.so (dil_loop + phys + anim + sk_calc 3D)!\n", n);
     }
 #endif
 }
@@ -818,6 +842,7 @@ bool on_key_down(SDL_Scancode sc) {
     if (sc == SDL_SCANCODE_F9) {
         int next = (g_time_mode.load() + 1) % 3;
         g_time_mode.store(next);
+        std::memset(g_loop_acc, 0, sizeof(g_loop_acc));
         std::memset(g_phys_acc, 0, sizeof(g_phys_acc));
         std::memset(g_anim_acc, 0, sizeof(g_anim_acc));
         play_clip(next == 0 ? g_zap[2] : (next == 2 ? g_estrondo : g_launch), 0.65f);
@@ -827,6 +852,7 @@ bool on_key_down(SDL_Scancode sc) {
     if (sc == SDL_SCANCODE_F10) {
         int next = (g_time_mode.load() == 2) ? 0 : 2;
         g_time_mode.store(next);
+        std::memset(g_loop_acc, 0, sizeof(g_loop_acc));
         std::memset(g_phys_acc, 0, sizeof(g_phys_acc));
         std::memset(g_anim_acc, 0, sizeof(g_anim_acc));
         play_clip(next == 2 ? g_estrondo : g_zap[2], 0.70f);

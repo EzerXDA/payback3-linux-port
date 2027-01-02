@@ -174,14 +174,15 @@ def generar(meta, so, gen):
         for a_i, e_i in mod_funcs:
             funciones.append([f"{a_i:x}", f"{e_i:x}"])
         funciones.sort(key=lambda x: (int(x[0], 16), int(x[1], 16)))
-        # Hooks nativos para Dilatación del Tiempo (dil_loop / dil_anim) y Skins 3D del mod (sk_calc)
+        # Hooks nativos para Dilatación del Tiempo (dil_loop en 0x2d5718->0x2d56f4, phys, anim) y Skins 3D del mod (sk_calc)
         enganches.extend([
+            ["2d5718", "animax_loop", "2d56f4"],
             ["570720", "animax_phys", "ret"],
             ["570d7c", "animax_anim", "ret"],
             ["14b794", "animax_skin_play", "-"],
             ["130df4", "animax_skin_cust", "-"],
         ])
-        print(f"AVISO: code-caves del mod mapeados ({len(mod_funcs)} entradas + 4 hooks nativos)", file=sys.stderr)
+        print(f"AVISO: code-caves del mod mapeados ({len(mod_funcs)} entradas + 5 hooks nativos)", file=sys.stderr)
 
     os.makedirs(gen, exist_ok=True)
     ficheros = {
