@@ -374,13 +374,28 @@ bool hook_cb_skin_play(rt::Ctx* c) {
     return false;
 }
 
-// Hook at 0x130df4 (after bl 0x146668 in Customize): w27 = lod, sp + 0x38 = MeshOut*
+// Hook at 0x130df4 (after bl 0x146668 in async ped mesh worker): w27 = lod, sp + 0x38 = MeshOut*, sp + 0x5f0 = 0x56-byte appearance copy
 bool hook_cb_skin_cust(rt::Ctx* c) {
     if (!g_skins_loaded || !rt::g_base) return false;
     const int32_t skin = rt::ld<int32_t>(rt::g_base + kModSkinOff);
     if (skin < 1 || skin > 3) return false;
+    // Skip vehicles (sp + 0x2c != 0 means 0x13ac8c vehicle mesh path, not ped 0x146668!)
+    if (rt::ld<uint32_t>(c->sp + 0x2cULL) != 0u) return false;
     const uint32_t lod = static_cast<uint32_t>(c->x[27]);
     if (lod > 8u) return false;
+
+    // Match the 0x56-byte appearance struct at sp+0x5f0 ONLY against player_obj or customize_ped
+    // so cops and street NPCs keep their own clothes!
+    const uint64_t app_copy = c->sp + 0x5f0ULL;
+    const uint64_t player = g_cur_player.load(std::memory_order_relaxed);
+    const uint64_t cust   = rt::ld<uint64_t>(rt::g_base + kCustomizePedOff);
+    bool is_ours = false;
+    if (player && std::memcmp(reinterpret_cast<const void*>(app_copy), reinterpret_cast<const void*>(player + 0xa86ULL), 0x56) == 0)
+        is_ours = true;
+    else if (cust && std::memcmp(reinterpret_cast<const void*>(app_copy), reinterpret_cast<const void*>(cust + 0xa86ULL), 0x56) == 0)
+        is_ours = true;
+    if (!is_ours) return false;
+
     apply_3d_skin_mesh(c, c->sp + 0x38ULL, skin);
     return false;
 }
@@ -489,7 +504,7 @@ float g_smooth_spd = 0.0f;
 bool g_was_fast = false;
 double g_last_zap_s = 0.0;
 double g_last_boom_s = 0.0;
-double g_last_jump_s = 0.0;
+bool g_was_grounded = true;
 uint32_t g_rng = 0x1337beefU;
 
 // MODS menu sync state
@@ -969,9 +984,13 @@ void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool mo
     g_ctx.use_dir    = 0;
     g_ctx.fov_boost  = (14.0f + target_mult * 0.5f) * ratio;
 
-    if (g_super_jump.load() && vy > 0.08f && (now_s - g_last_jump_s) > 0.45) {
-        rt::st<float>(player_obj + 0x214ULL, std::max(vy * 2.4f, 0.50f));
-        g_last_jump_s = now_s;
+    // Super Jump: fires ONCE per ground->air takeoff (prevents launching into outer space!)
+    if (std::fabs(vy) < 0.015f) {
+        g_was_grounded = true;
+    } else if (g_super_jump.load() && g_was_grounded && vy > 0.05f && vy < 0.32f) {
+        g_was_grounded = false;
+        const float boosted = std::clamp(vy * 1.85f, 0.24f, 0.38f);
+        rt::st<float>(player_obj + 0x214ULL, boosted);
     }
 
     rt::st<uint64_t>(hdr + 0x20ULL, reinterpret_cast<uint64_t>(&g_ctx));
