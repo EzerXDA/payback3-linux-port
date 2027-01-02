@@ -450,6 +450,13 @@ void draw_help(rt::Ctx* c) {
             }
             if (!k.empty()) lines.emplace_back(tr(r.en, r.es), k);
         }
+        if (host::animax::detected() && m == FOOT) {
+            const bool pt = g_cfg.locale.compare(0, 2, "pt") == 0;
+            lines.emplace_back(pt ? "Modo Flash (AnimaX)" : tr("Flash Mode (AnimaX)", "Modo Flash (AnimaX)"), "F5 / L3");
+            lines.emplace_back(pt ? "Velocidade Flash (3x-12x)" : tr("Flash Speed (3x-12x)", "Velocidad Flash (3x-12x)"), "F6");
+            lines.emplace_back(pt ? "Super Pulo (Flash)" : tr("Super Jump (Flash)", "Súper Salto (Flash)"), "F7");
+            lines.emplace_back(pt ? "Cor dos Raios 3D" : tr("3D Lightning Color", "Color de Rayos 3D"), "F8");
+        }
     }
     draw_help_lines(c, lines, std::min(1.0f, (float)(until - now) / 500));
 }

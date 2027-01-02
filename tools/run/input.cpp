@@ -686,7 +686,7 @@ bool ctl_begin(rt::Ctx* c) {
     }
     if (n.mode == NONE) g_view_steps = 0;
     const bool foot = n.mode == FOOT;
-    host::animax::tick(o, foot && !rt::ld<uint64_t>(o + g::oVehicle), dt);
+    host::animax::tick(c, o, foot && !rt::ld<uint64_t>(o + g::oVehicle), dt);
     const int32_t weapon = foot ? rt::ld<int32_t>(o + g::oWeapon) : -1;
     n.foot_release = foot && foot_release_weapon(weapon) && !rt::ld<uint64_t>(o + g::oVehicle);
     const uint64_t release_object = n.foot_release ? o : 0;
