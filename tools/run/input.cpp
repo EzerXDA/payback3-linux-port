@@ -247,10 +247,13 @@ template <class T> void wr(uint64_t off, T v) { rt::st<T>(rt::g_base + off, v); 
 
 enum Mode { NONE, FOOT, STICK, FLY, DRIVE };
 const char* const kModeName[] = {"sin control", "a pie", "vehículo con stick", "aeronave", "vehículo"};
-uint64_t player_object() {
+int player_object_idx() {
     int pl = rd<int32_t>(g::kPlayer);
-    if (pl < 0 || pl > 15) return 0;
-    int obj = rd<int16_t>(g::kPlayers + g::pStride * (uint64_t)pl + g::pObject);
+    if (pl < 0 || pl > 15) return -1;
+    return rd<int16_t>(g::kPlayers + g::pStride * (uint64_t)pl + g::pObject);
+}
+uint64_t player_object() {
+    int obj = player_object_idx();
     return obj < 0 ? 0 : rd<uint64_t>(g::kObjects + 8 * (uint64_t)obj);
 }
 // Un aviso del juego con botones (los atiende popup_buttons). La tienda de monedas se abre por encima.
@@ -686,7 +689,6 @@ bool ctl_begin(rt::Ctx* c) {
     }
     if (n.mode == NONE) g_view_steps = 0;
     const bool foot = n.mode == FOOT;
-    host::animax::tick(c, o, foot && !rt::ld<uint64_t>(o + g::oVehicle), dt);
     const int32_t weapon = foot ? rt::ld<int32_t>(o + g::oWeapon) : -1;
     n.foot_release = foot && foot_release_weapon(weapon) && !rt::ld<uint64_t>(o + g::oVehicle);
     const uint64_t release_object = n.foot_release ? o : 0;
@@ -728,6 +730,7 @@ bool ctl_begin(rt::Ctx* c) {
     g_mouse_x = g_mouse_y = 0;
     g_c = n;
     const bool walk = (n.mode == FOOT || n.mode == STICK || n.mode == FLY) && (n.x != 0 || n.y != 0);
+    host::animax::tick(c, player_object_idx(), o, foot && !rt::ld<uint64_t>(o + g::oVehicle), walk, dt);
     wr<int32_t>(g::kMoveFinger, walk ? kNoFinger : -1);
     return false;
 }

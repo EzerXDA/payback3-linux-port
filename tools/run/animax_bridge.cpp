@@ -75,9 +75,8 @@ std::atomic<bool> g_super_jump{false};
 std::atomic<int>  g_trail_mode{0};   // 0=Red (Reverse Flash), 1=Yellow (Flash), 2=Blue (Zoom), 3=Off
 
 constexpr float kSpeedTiers[4] = {3.0f, 5.0f, 8.0f, 12.0f};
-constexpr int   kSubsteps[4]   = {4, 6, 10, 14};
+constexpr int   kSubsteps[4]   = {3, 5, 8, 12};
 constexpr int   kAnimMult[4]   = {2, 3, 4, 5};
-constexpr uint64_t kObjListPtrOff = 0x5cdc98ULL;
 constexpr uint64_t kOrigPhysicsOff = 0x570720ULL;
 constexpr const char* kTrailNames[4] = {"Vermelho (Flash Reverso)", "Amarelo (Flash)", "Azul (Zoom)", "Desligado"};
 constexpr uint32_t kTrailColors[3]   = {0xffff1818U, 0xffffd820U, 0xff28a8ffU};
@@ -154,25 +153,7 @@ bool g_was_fast = false;
 double g_last_zap_s = 0.0;
 double g_last_boom_s = 0.0;
 double g_last_jump_s = 0.0;
-int g_cached_player_idx = -1;
 uint32_t g_rng = 0x1337beefU;
-
-static int find_player_idx(uint64_t player_obj) {
-    if (!rt::g_base || !player_obj) return -1;
-    const uint64_t obj_list = rt::ld<uint64_t>(rt::g_base + kObjListPtrOff);
-    if (!obj_list) return -1;
-    if (g_cached_player_idx >= 0 && g_cached_player_idx < 2048) {
-        if (rt::ld<uint64_t>(obj_list + static_cast<uint64_t>(g_cached_player_idx) * 8ULL) == player_obj)
-            return g_cached_player_idx;
-    }
-    for (int i = 0; i < 2048; ++i) {
-        if (rt::ld<uint64_t>(obj_list + static_cast<uint64_t>(i) * 8ULL) == player_obj) {
-            g_cached_player_idx = i;
-            return i;
-        }
-    }
-    return -1;
-}
 
 static float rng_f() {
     g_rng ^= g_rng << 13;
@@ -265,7 +246,7 @@ bool on_pad_down(SDL_GamepadButton btn, bool on_foot) {
     return false;
 }
 
-void tick(rt::Ctx* c, uint64_t player_obj, bool on_foot, float dt) {
+void tick(rt::Ctx* c, int player_idx, uint64_t player_obj, bool on_foot, bool moving_input, float dt) {
     if (!g_detected.load() || !rt::g_base) return;
     const uint64_t hdr = rt::g_base + kSharedHdrOff;
 
@@ -287,72 +268,63 @@ void tick(rt::Ctx* c, uint64_t player_obj, bool on_foot, float dt) {
     const float vy = rt::ld<float>(player_obj + 0x214ULL);
     const float vz = rt::ld<float>(player_obj + 0x218ULL);
 
-    float hspd = std::sqrt(vx * vx + vz * vz);
-    float disp_spd = hspd;
+    // Note: Payback 3 stores per-tick velocity (~0.05..0.25) at +0x210/+0x218,
+    // so convert to m/s (*60) and also track real position delta per second.
+    const float hspd_raw = std::sqrt(vx * vx + vz * vz);
+    float disp_spd = hspd_raw * 60.0f;
     if (g_have_pos && dt > 0.002f) {
         float dx = px - g_lx, dz = pz - g_lz;
         float measured = std::sqrt(dx * dx + dz * dz) / dt;
-        if (measured < 90.0f) disp_spd = std::max(disp_spd, measured);
+        if (measured < 250.0f) disp_spd = std::max(disp_spd, measured);
     }
     g_lx = px; g_ly = py; g_lz = pz; g_have_pos = true;
-    g_smooth_spd += (disp_spd - g_smooth_spd) * std::clamp(dt * 10.0f, 0.0f, 1.0f);
+    if (!moving_input) g_smooth_spd *= std::max(0.0f, 1.0f - dt * 18.0f);
+    else g_smooth_spd += (disp_spd - g_smooth_spd) * std::clamp(dt * 12.0f, 0.0f, 1.0f);
 
-    const float ratio = std::clamp((g_smooth_spd - 1.5f) / 14.0f, 0.0f, 1.0f);
+    const float ratio = moving_input ? std::clamp((g_smooth_spd - 2.0f) / 18.0f, 0.0f, 1.0f) : 0.0f;
     const double now_s = static_cast<double>(SDL_GetTicks()) * 0.001;
 
-    // IMPORTANT: Keep cave 0x5705a0 disabled (max_speed = 0.0f) because 0x378cd8 passes
-    // x1=player_obj for EVERY world object (cars/NPCs), so 0x5705a0 would speed up the entire
-    // world! Instead, we keep caves 0x570d7c (player-only anim), 0x5704a8 (FOV) and 0x5703d8
-    // (3D sparks) active, and run the extra physics substeps ONLY for the player's own index.
+    // Keep cave 0x5705a0 disabled (max_speed = 0.0f) so cars, traffic, cops and NPCs stay 100% normal 1x!
+    // Caves 0x570d7c (player-only anim), 0x5704a8 (FOV) and 0x5703d8 (3D sparks) remain native.
     g_ctx.player_obj = player_obj;
-    g_ctx.anim_speed = (ratio > 0.15f) ? kAnimMult[tier] : 1;
+    g_ctx.anim_speed = (moving_input && hspd_raw > 0.01f) ? kAnimMult[tier] : 1;
     g_ctx.speed_mult = 0.0f;
     g_ctx.max_speed  = 0.0f;
     g_ctx.substeps   = 0;
     g_ctx.jump_y     = 0.0f;
     g_ctx.jump_mode  = 0;
     g_ctx.use_dir    = 0;
-    g_ctx.fov_boost  = 18.0f * ratio; // degrees (cave 0x5704a8 adds to FOV in degrees)
+    g_ctx.fov_boost  = 20.0f * ratio; // degrees (cave 0x5704a8 adds to FOV in degrees)
 
     // Super Jump (player-only, triggered once on takeoff)
-    if (g_super_jump.load() && vy > 1.8f && (now_s - g_last_jump_s) > 0.45) {
-        rt::st<float>(player_obj + 0x214ULL, std::max(vy, 11.5f));
+    if (g_super_jump.load() && vy > 0.08f && (now_s - g_last_jump_s) > 0.45) {
+        rt::st<float>(player_obj + 0x214ULL, std::max(vy * 2.2f, 0.45f));
         g_last_jump_s = now_s;
     }
 
-    // Publish header before running player-only substeps (with max_speed=0 so 0x5705a0 never fires)
+    // Publish header before running player-only substeps (max_speed=0 keeps 0x5705a0 off)
     rt::st<uint64_t>(hdr + 0x20ULL, reinterpret_cast<uint64_t>(&g_ctx));
     rt::st<uint32_t>(hdr + 0x14ULL, 0x4dU); // 'M'
 
-    // Player-only Flash Speed substeps using native physics step 0x570720 (0x372670)
-    // Cars, traffic, cops and NPCs stay at 100% normal 1x speed!
-    if (c && hspd > 0.35f) {
-        const int pidx = find_player_idx(player_obj);
-        if (pidx >= 0) {
-            const float target_mult = kSpeedTiers[tier];
-            const float max_spd = 18.0f + target_mult * 4.5f;
-            const float eff_mult = std::min(target_mult, max_spd / std::max(hspd, 0.001f));
-            const float extra_mult = eff_mult - 1.0f;
-            if (extra_mult > 0.05f) {
-                const int extra_steps = std::max(1, kSubsteps[tier] - 1);
-                const float per_step = std::min(1.35f, extra_mult / static_cast<float>(extra_steps));
-                const float cur_vy = rt::ld<float>(player_obj + 0x214ULL);
-                const float sub_vx = vx * per_step;
-                const float sub_vz = vz * per_step;
-                rt::Ctx saved = *c;
-                for (int s = 0; s < extra_steps; ++s) {
-                    rt::st<float>(player_obj + 0x210ULL, sub_vx);
-                    rt::st<float>(player_obj + 0x214ULL, 0.0f);
-                    rt::st<float>(player_obj + 0x218ULL, sub_vz);
-                    rt::call(c, rt::g_base + kOrigPhysicsOff, static_cast<uint64_t>(pidx), player_obj);
-                }
-                *c = saved;
-                // Restore original velocity for the game's normal 1x frame step
-                rt::st<float>(player_obj + 0x210ULL, vx);
-                rt::st<float>(player_obj + 0x214ULL, cur_vy);
-                rt::st<float>(player_obj + 0x218ULL, vz);
-            }
+    // Player-only Flash Speed substeps using exact player_idx + native physics step 0x570720 (0x372670).
+    // Only fires while the player is actually holding movement input (eliminates slippery/ice braking!)
+    // and runs exact (tier - 1) extra 1x steps so total movement is 3x / 5x / 8x / 12x with full wall collision!
+    if (c && player_idx >= 0 && moving_input && hspd_raw > 0.005f) {
+        const int extra_steps = std::max(1, kSubsteps[tier] - 1);
+        const float cur_vy = rt::ld<float>(player_obj + 0x214ULL);
+        const float sub_vy = (std::fabs(cur_vy) < 0.05f) ? 0.0f : (cur_vy / static_cast<float>(kSubsteps[tier]));
+        rt::Ctx saved = *c;
+        for (int s = 0; s < extra_steps; ++s) {
+            rt::st<float>(player_obj + 0x210ULL, vx);
+            rt::st<float>(player_obj + 0x214ULL, sub_vy);
+            rt::st<float>(player_obj + 0x218ULL, vz);
+            rt::call(c, rt::g_base + kOrigPhysicsOff, static_cast<uint64_t>(player_idx), player_obj);
         }
+        *c = saved;
+        // Restore original velocity for the game's normal 1x frame step
+        rt::st<float>(player_obj + 0x210ULL, vx);
+        rt::st<float>(player_obj + 0x214ULL, cur_vy);
+        rt::st<float>(player_obj + 0x218ULL, vz);
     }
 
     // Re-read post-substep player position for accurate 3D lightning placement
@@ -362,22 +334,25 @@ void tick(rt::Ctx* c, uint64_t player_obj, bool on_foot, float dt) {
 
     // Native 3D lightning/spark trail via cave 0x5703d8 -> 0x35c70c
     const int tmode = g_trail_mode.load();
-    if (tmode < 3 && ratio > 0.15f) {
+    if (tmode < 3 && moving_input && hspd_raw > 0.01f) {
         const uint32_t col = kTrailColors[tmode];
-        uint32_t n = static_cast<uint32_t>(8 + ratio * 16.0f);
+        const float dir_scale = 1.0f / std::max(hspd_raw, 0.01f);
+        const float dx_dir = vx * dir_scale;
+        const float dz_dir = vz * dir_scale;
+        uint32_t n = static_cast<uint32_t>(10 + ratio * 18.0f);
         g_pbuf.count = n;
         for (uint32_t i = 0; i < n; ++i) {
             auto& pt = g_pbuf.items[i];
             float t = static_cast<float>(i) / static_cast<float>(n);
-            pt.x = fpx - vx * t * 0.045f + (rng_f() - 0.5f) * 0.70f;
+            pt.x = fpx - dx_dir * t * (1.2f + ratio * 2.4f) + (rng_f() - 0.5f) * 0.65f;
             pt.y = fpy + 0.30f + rng_f() * 1.35f;
-            pt.z = fpz - vz * t * 0.045f + (rng_f() - 0.5f) * 0.70f;
-            pt.vx = -vx * 0.10f + (rng_f() - 0.5f) * 2.2f;
+            pt.z = fpz - dz_dir * t * (1.2f + ratio * 2.4f) + (rng_f() - 0.5f) * 0.65f;
+            pt.vx = -dx_dir * 1.4f + (rng_f() - 0.5f) * 2.2f;
             pt.vy = (rng_f() - 0.35f) * 1.6f;
-            pt.vz = -vz * 0.10f + (rng_f() - 0.5f) * 2.2f;
-            pt.size = 0.14f + rng_f() * 0.22f;
+            pt.vz = -dz_dir * 1.4f + (rng_f() - 0.5f) * 2.2f;
+            pt.size = 0.16f + rng_f() * 0.24f;
             pt.color = col;
-            pt.life = 0.16f + rng_f() * 0.20f;
+            pt.life = 0.18f + rng_f() * 0.22f;
             pt.kind = 0x83; // native Payback 3 additive spark/glow particle
         }
         g_ctx.particle_buf = reinterpret_cast<uint64_t>(&g_pbuf);
