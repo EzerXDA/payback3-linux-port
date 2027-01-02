@@ -388,7 +388,7 @@ if(EXISTS ${FULL_TABLE})
   target_link_libraries(user_radio PRIVATE Threads::Threads ${SDL3_TARGET} ${RADIO_LINK})
   target_link_libraries(pb3_config PRIVATE user_radio)
   target_compile_definitions(pb3_config PRIVATE PB3_CONFIG_RADIO)
-  add_executable(pb3_m4 tools/run/pb3_m4.cpp tools/run/input.cpp tools/run/audio.cpp tools/run/photo.cpp)
+  add_executable(pb3_m4 tools/run/pb3_m4.cpp tools/run/input.cpp tools/run/audio.cpp tools/run/photo.cpp tools/run/animax_bridge.cpp)
   target_link_libraries(pb3_m4 PRIVATE pb3 bc7conv user_radio port_config ${SDL3_TARGET} ${PNG_TARGET})
     list(APPEND FULL_EXES pb3_m4)
     # M8: pb3_cache va en el paquete, así que enlaza con libpb3.so (la del usuario) y no con guest_lzma: no lleva código del juego.

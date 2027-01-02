@@ -32,6 +32,7 @@
 #include <utility>
 
 #include "android/android.hpp"
+#include "animax_bridge.hpp"
 #include "guest_args.hpp"
 #include "guest_watch.hpp"
 #include "host.hpp"
@@ -685,6 +686,7 @@ bool ctl_begin(rt::Ctx* c) {
     }
     if (n.mode == NONE) g_view_steps = 0;
     const bool foot = n.mode == FOOT;
+    host::animax::tick(o, foot && !rt::ld<uint64_t>(o + g::oVehicle), dt);
     const int32_t weapon = foot ? rt::ld<int32_t>(o + g::oWeapon) : -1;
     n.foot_release = foot && foot_release_weapon(weapon) && !rt::ld<uint64_t>(o + g::oVehicle);
     const uint64_t release_object = n.foot_release ? o : 0;
@@ -1621,6 +1623,8 @@ bool input_event(const SDL_Event& e) {
         case SDL_EVENT_KEY_DOWN:
         case SDL_EVENT_KEY_UP:
             if (e.key.repeat && !(kb_visible() && e.key.scancode == SDL_SCANCODE_BACKSPACE)) return true;
+            if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && !kb_visible() && host::animax::on_key_down(e.key.scancode))
+                return true;
             v.type = Ev::KEY;
             v.down = e.key.down;
             v.name = SDL_GetScancodeName(e.key.scancode);   // por posición: WASD vale en cualquier teclado
@@ -1634,6 +1638,9 @@ bool input_event(const SDL_Event& e) {
         case SDL_EVENT_GAMEPAD_REMOVED: note_pads(); return false;
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
         case SDL_EVENT_GAMEPAD_BUTTON_UP:
+            if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN &&
+                host::animax::on_pad_down((SDL_GamepadButton)e.gbutton.button, g_c.mode == FOOT))
+                return true;
             v.type = Ev::PAD;
             v.down = e.gbutton.down;
             v.name = SDL_GetGamepadStringForButton((SDL_GamepadButton)e.gbutton.button);

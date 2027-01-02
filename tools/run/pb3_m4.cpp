@@ -45,6 +45,7 @@
 #include <thread>
 
 #include "android/android.hpp"
+#include "animax_bridge.hpp"
 #include "elf_image.hpp"
 #include "bc7cache.hpp"
 #include "host.hpp"
@@ -413,6 +414,7 @@ int main(int argc, char** argv) {
     rt::load_bionic(argv[2]);
     rt::check_target(argv[1]);
     rt::load_image(argv[1]);
+    host::animax::init(p.assets);
     rt::trace_image(rt::g_base, rt::image_span());
     rt::Ctx* c = rt::thread_ctx();
     rt::trace_set_thread("T0", c->stack_lo, c->stack_hi);

@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "android/android.hpp"
+#include "animax_bridge.hpp"
 #include "guest_watch.hpp"
 #include "host.hpp"
 
@@ -144,6 +145,8 @@ void SDLCALL feed(void*, SDL_AudioStream*, int need, int) {
         }
     }
     if (!take.empty()) {
+        if ((take.size() & 1u) == 0)
+            host::animax::mix_s16le(reinterpret_cast<int16_t*>(take.data()), take.size() / 2);
         SDL_PutAudioStreamData(g_stream, take.data(), (int)take.size());
         g_given += (uint32_t)take.size();
     }
@@ -159,6 +162,8 @@ void SDLCALL feed(void*, SDL_AudioStream*, int need, int) {
         if (g_gaps) std::fprintf(g_gaps, "%llu\t%d\n", (unsigned long long)(g_given / g_frame_bytes), gap / g_frame_bytes);
         static std::vector<uint8_t> zero;
         zero.assign((size_t)gap, 0);
+        if ((zero.size() & 1u) == 0)
+            host::animax::mix_s16le(reinterpret_cast<int16_t*>(zero.data()), zero.size() / 2);
         SDL_PutAudioStreamData(g_stream, zero.data(), gap);
         g_given += (uint32_t)gap;
     }
